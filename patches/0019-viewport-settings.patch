@@ -1,0 +1,330 @@
+Summary: Adds a Viewport tab (pixel size, viewport samples and denoise) that only the viewport uses.
+hydra: viewport-only settings; output of low resolution tiles
+
+The Solaris viewport sets houdini:viewport. Only then the delegate reads cycles:viewport:pixel_size,
+cycles:viewport:low_res_start (session settings: the session is made again, and UsdRenderers.json
+restarts the renderer when they change), cycles:viewport:samples (0: cycles:samples) and
+cycles:viewport:denoise (0: as cycles:integrator:use_denoise, 1: off, 2: on). Other renders keep
+Cycles' plain full resolution start.
+
+At a resolution divider or pixel size the render buffers hold fewer pixels than the tile, and the
+output driver received them packed into the tile's size (a squashed, doubled image). PathTraceTile
+now scales them up to the tile, nearest pixel, like the display driver does.
+
+diff --git a/src/hydra/render_delegate.cpp b/src/hydra/render_delegate.cpp
+--- a/src/hydra/render_delegate.cpp
++++ b/src/hydra/render_delegate.cpp
+@@ -32,6 +32,7 @@
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+ TF_DEFINE_PUBLIC_TOKENS(HdCyclesRenderSettingsTokens, HD_CYCLES_RENDER_SETTINGS_TOKENS);
++TF_DEFINE_PUBLIC_TOKENS(HdCyclesViewportTokens, HD_CYCLES_VIEWPORT_TOKENS);
+ 
+ // clang-format off
+ TF_DEFINE_PRIVATE_TOKENS(_tokens,
+@@ -105,15 +106,33 @@ std::string GetStringSetting(const VtValue &value, const std::string &fallback)
+   return fallback;
+ }
+ 
++static bool IsSessionSetting(const TfToken &key)
++{
++  return key == HdCyclesRenderSettingsTokens->device ||
++         key == HdCyclesRenderSettingsTokens->threads ||
++         key == HdCyclesViewportTokens->viewport || key == HdCyclesViewportTokens->pixelSize ||
++         key == HdCyclesViewportTokens->lowResStart;
++}
++
+ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
+ {
+   SessionParams params;
+   params.threads = 0;
+   params.background = false;
+-  // Start at a lower resolution after each reset, as Blender's viewport does, so that tumbling and
+-  // panning show a coarse image at once instead of waiting for a full resolution sample. Batch
+-  // renders only keep the final full resolution result.
+-  params.use_resolution_divider = true;
++  // In the viewport, start at a lower resolution after each reset, as Blender's viewport does, so
++  // that tumbling and panning show a coarse image at once, and optionally render with bigger
++  // pixels. Other renders (husk) keep Cycles' plain full resolution.
++  params.use_resolution_divider = false;
++  const auto setting = [&settings](const TfToken &key) {
++    const auto it = settings.find(key);
++    return it != settings.end() ? it->second : VtValue();
++  };
++  if (VtValue::Cast<bool>(setting(HdCyclesViewportTokens->viewport)).GetWithDefault(false)) {
++    params.use_resolution_divider =
++        VtValue::Cast<bool>(setting(HdCyclesViewportTokens->lowResStart)).GetWithDefault(true);
++    params.pixel_size = std::clamp(
++        VtValue::Cast<int>(setting(HdCyclesViewportTokens->pixelSize)).GetWithDefault(1), 1, 8);
++  }
+   if (const char *e = getenv("HDCYCLES_RESOLUTION_DIVIDER")) {
+     params.use_resolution_divider = atoi(e) != 0;
+   }
+@@ -531,7 +550,10 @@ void HdCyclesDelegate::SetDeviceSetting(const TfToken &key, const VtValue &value
+ 
+   const SessionParams params = GetSessionParams(_appliedSettings);
+   const SessionParams &current = _renderParam->session->params;
+-  if (params.device.id == current.device.id && params.threads == current.threads) {
++  if (params.device.id == current.device.id && params.threads == current.threads &&
++      params.pixel_size == current.pixel_size &&
++      params.use_resolution_divider == current.use_resolution_divider)
++  {
+     return;
+   }
+ 
+@@ -545,24 +567,51 @@ void HdCyclesDelegate::SetDeviceSetting(const TfToken &key, const VtValue &value
+ 
+   const HdRenderSettingsMap settings = _appliedSettings;
+   for (const auto &setting : settings) {
+-    if (setting.first != HdCyclesRenderSettingsTokens->device &&
+-        setting.first != HdCyclesRenderSettingsTokens->threads)
+-    {
++    if (!IsSessionSetting(setting.first)) {
+       SetRenderSetting(setting.first, setting.second);
+     }
+   }
++  const auto viewport = _appliedSettings.find(HdCyclesViewportTokens->viewport);
++  _renderParam->viewport.active = viewport != _appliedSettings.end() &&
++                                  VtValue::Cast<bool>(viewport->second).GetWithDefault(false);
++  ApplyViewportOverrides();
+ }
+ 
+ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS::VtValue &value)
+ {
+-  if (key == HdCyclesRenderSettingsTokens->device || key == HdCyclesRenderSettingsTokens->threads)
+-  {
++  if (getenv("HDCYCLES_DEBUG_CAMERA")) {
++    fprintf(stderr, "hdCycles setting: %s = %s\n", key.GetText(), TfStringify(value).c_str());
++  }
++
++  if (IsSessionSetting(key)) {
+     SetDeviceSetting(key, value);
++    if (key == HdCyclesViewportTokens->viewport) {
++      _renderParam->viewport.active = VtValue::Cast<bool>(value).GetWithDefault(false);
++      ApplyViewportOverrides();
++    }
+     return;
+   }
+-
+-  if (getenv("HDCYCLES_DEBUG_CAMERA")) {
+-    fprintf(stderr, "hdCycles setting: %s = %s\n", key.GetText(), TfStringify(value).c_str());
++  if (key == HdCyclesViewportTokens->samples || key == HdCyclesViewportTokens->denoise ||
++      key == HdCyclesRenderSettingsTokens->samples || key == HdCyclesViewportTokens->useDenoise)
++  {
++    if (_canRecreateSession && !_sessionInUse) {
++      _appliedSettings[key] = value;
++    }
++    HdCyclesSession::ViewportOverrides &v = _renderParam->viewport;
++    if (key == HdCyclesViewportTokens->samples) {
++      v.samples = VtValue::Cast<int>(value).GetWithDefault(0);
++    }
++    else if (key == HdCyclesViewportTokens->denoise) {
++      v.denoise = VtValue::Cast<int>(value).GetWithDefault(0);
++    }
++    else if (key == HdCyclesRenderSettingsTokens->samples) {
++      v.finalSamples = VtValue::Cast<int>(value).GetWithDefault(-1);
++    }
++    else {
++      v.finalDenoise = VtValue::Cast<bool>(value).GetWithDefault(false) ? 1 : 0;
++    }
++    ApplyViewportOverrides();
++    return;
+   }
+ 
+   {
+@@ -685,6 +734,40 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
+   }
+ }
+ 
++/* Samples and denoising: the viewport values where set, the final ones otherwise. */
++void HdCyclesDelegate::ApplyViewportOverrides()
++{
++  Scene *const scene = _renderParam->session->scene.get();
++  Session *const session = _renderParam->session;
++  HdCyclesSession::ViewportOverrides &v = _renderParam->viewport;
++
++  if (v.defaultSamples < 0) {
++    v.defaultSamples = session->params.samples;
++    v.defaultDenoise = scene->integrator->get_use_denoise() ? 1 : 0;
++  }
++  int samples = v.finalSamples > 0 ? v.finalSamples : v.defaultSamples;
++  if (v.active && v.samples > 0) {
++    samples = v.samples;
++  }
++  samples = std::clamp(samples, 1, int(Integrator::MAX_SAMPLES));
++  if (samples != session->params.samples) {
++    session->set_samples(samples);
++  }
++
++  bool denoise = (v.finalDenoise >= 0 ? v.finalDenoise : v.defaultDenoise) != 0;
++  if (v.active && v.denoise == 1) {
++    denoise = false;
++  }
++  else if (v.active && v.denoise == 2) {
++    denoise = true;
++  }
++  if (denoise != scene->integrator->get_use_denoise()) {
++    scene->integrator->set_use_denoise(denoise);
++    scene->integrator->tag_update(scene, Integrator::UPDATE_ALL);
++    ++_settingsVersion;
++  }
++}
++
+ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
+ {
+   Scene *const scene = _renderParam->session->scene.get();
+diff --git a/src/hydra/render_delegate.h b/src/hydra/render_delegate.h
+--- a/src/hydra/render_delegate.h
++++ b/src/hydra/render_delegate.h
+@@ -34,6 +34,14 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+ TF_DECLARE_PUBLIC_TOKENS(HdCyclesRenderSettingsTokens, HD_CYCLES_RENDER_SETTINGS_TOKENS);
+ 
++// Viewport-only settings; houdini:viewport is set by the Solaris viewport, not by husk
++#define HD_CYCLES_VIEWPORT_TOKENS \
++  ((viewport, "houdini:viewport"))((pixelSize, "cycles:viewport:pixel_size"))( \
++      (lowResStart, "cycles:viewport:low_res_start"))((samples, "cycles:viewport:samples"))( \
++      (denoise, "cycles:viewport:denoise"))((useDenoise, "cycles:integrator:use_denoise"))
++
++TF_DECLARE_PUBLIC_TOKENS(HdCyclesViewportTokens, HD_CYCLES_VIEWPORT_TOKENS);
++
+ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
+  public:
+   HdCyclesDelegate(const PXR_NS::HdRenderSettingsMap &settingsMap,
+@@ -102,6 +110,7 @@ class HdCyclesDelegate final : public PXR_NS::HdRenderDelegate {
+ 
+  private:
+   void SetDeviceSetting(const PXR_NS::TfToken &key, const PXR_NS::VtValue &value);
++  void ApplyViewportOverrides();
+ 
+   PXR_NS::Hgi *_hgi = nullptr;
+   std::unique_ptr<HdCyclesSession> _renderParam;
+diff --git a/src/hydra/session.h b/src/hydra/session.h
+--- a/src/hydra/session.h
++++ b/src/hydra/session.h
+@@ -157,6 +157,17 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
+     _depthProjection = projection;
+     _depthToNdc = toNdc;
+   }
++  /* Viewport-only samples and denoising (cycles:viewport:*), see ApplyViewportOverrides. */
++  struct ViewportOverrides {
++    bool active = false;   /* houdini:viewport */
++    int samples = 0;       /* 0: the final samples */
++    int denoise = 0;       /* 0: as final, 1: off, 2: on */
++    int finalSamples = -1; /* cycles:samples, -1 when not set */
++    int finalDenoise = -1; /* cycles:integrator:use_denoise, -1 when not set */
++    int defaultSamples = -1;
++    int defaultDenoise = 0;
++  } viewport;
++
+   /* Time of the last session reset (seconds, steady clock), for HDCYCLES_DEBUG_CAMERA timing. */
+   std::atomic<double> resetTime{0.0};
+ 
+diff --git a/src/hydra/render_pass.cpp b/src/hydra/render_pass.cpp
+--- a/src/hydra/render_pass.cpp
++++ b/src/hydra/render_pass.cpp
+@@ -316,7 +316,15 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
+                                    .count();
+       _renderParam->resetTime = resetTime;
+       if (getenv("HDCYCLES_DEBUG_CAMERA")) {
+-        fprintf(stderr, "hdCycles reset: %.3f %dx%d\n", resetTime, buffer_params.width, buffer_params.height);
++        fprintf(stderr,
++                "hdCycles reset: %.3f %dx%d pixel size %d low res start %d samples %d denoise %d\n",
++                resetTime,
++                buffer_params.width,
++                buffer_params.height,
++                session->params.pixel_size,
++                int(session->params.use_resolution_divider),
++                session->params.samples,
++                int(scene->integrator->get_use_denoise()));
+       }
+     }
+ 
+diff --git a/src/integrator/path_trace.cpp b/src/integrator/path_trace.cpp
+--- a/src/integrator/path_trace.cpp
++++ b/src/integrator/path_trace.cpp
+@@ -1259,6 +1259,18 @@ bool PathTrace::set_render_tile_pixels(PassAccessor &pass_accessor,
+   return success;
+ }
+ 
++int2 PathTrace::get_render_tile_pixels_size(const PassAccessor &pass_accessor) const
++{
++  if (full_frame_state_.render_buffers) {
++    return get_render_tile_size();
++  }
++  const BufferParams &params = (big_tile_denoise_work_ && render_state_.has_denoised_result &&
++                                pass_accessor.get_pass_access_info().mode == PassMode::DENOISED) ?
++                                   render_state_.effective_denoised_big_tile_params :
++                                   render_state_.effective_big_tile_params;
++  return make_int2(params.window_width, params.window_height);
++}
++
+ int2 PathTrace::get_render_tile_size() const
+ {
+   if (full_frame_state_.render_buffers) {
+diff --git a/src/integrator/path_trace.h b/src/integrator/path_trace.h
+--- a/src/integrator/path_trace.h
++++ b/src/integrator/path_trace.h
+@@ -166,6 +166,10 @@ class PathTrace {
+    * NOTE: If the full-frame buffer processing is in progress, returns parameters of the full-frame
+    * instead. */
+   int2 get_render_tile_size() const;
++
++  /* Size of the pixels get_render_tile_pixels() writes for this accessor: smaller than the tile
++   * while rendering at a resolution divider or pixel size. */
++  int2 get_render_tile_pixels_size(const PassAccessor &pass_accessor) const;
+   int2 get_render_tile_offset() const;
+   int2 get_render_size() const;
+ 
+diff --git a/src/integrator/path_trace_tile.cpp b/src/integrator/path_trace_tile.cpp
+--- a/src/integrator/path_trace_tile.cpp
++++ b/src/integrator/path_trace_tile.cpp
+@@ -9,6 +9,10 @@
+ #include "scene/pass.h"
+ #include "session/buffers.h"
+ 
++#include "util/tbb.h"
++
++#include <cstring>
++
+ CCL_NAMESPACE_BEGIN
+ 
+ PathTraceTile::PathTraceTile(PathTrace &path_trace)
+@@ -68,9 +72,35 @@ bool PathTraceTile::get_pass_pixels(const string_view pass_name,
+       pass_access_info.use_approximate_shadow_catcher && !buffer_params.use_transparent_background;
+ 
+   const PassAccessorCPU pass_accessor(pass_access_info, exposure, num_samples);
+-  const PassAccessor::Destination destination(pixels, num_channels);
+ 
+-  return path_trace_.get_render_tile_pixels(pass_accessor, destination);
++  /* At a resolution divider or pixel size the buffers hold fewer pixels than the tile. Scale them
++   * up (nearest pixel), as the display driver would, so that the output driver always gets the
++   * tile's size. */
++  const int2 have = path_trace_.get_render_tile_pixels_size(pass_accessor);
++  if (have.x <= 0 || have.y <= 0 || have.x > size.x || have.y > size.y ||
++      (have.x == size.x && have.y == size.y))
++  {
++    const PassAccessor::Destination destination(pixels, num_channels);
++    return path_trace_.get_render_tile_pixels(pass_accessor, destination);
++  }
++
++  /* Sized for the whole tile: the accessor never writes more than that. */
++  vector<float> low(size_t(size.x) * size.y * num_channels);
++  const PassAccessor::Destination destination(low.data(), num_channels);
++  if (!path_trace_.get_render_tile_pixels(pass_accessor, destination)) {
++    return false;
++  }
++  const int2 out = size;
++  parallel_for(0, out.y, [&](const int y) {
++    const int sy = min(have.y - 1, int(int64_t(y) * have.y / out.y));
++    const float *row = low.data() + size_t(sy) * have.x * num_channels;
++    float *dst = pixels + size_t(y) * out.x * num_channels;
++    for (int x = 0; x < out.x; ++x, dst += num_channels) {
++      const int sx = min(have.x - 1, int(int64_t(x) * have.x / out.x));
++      memcpy(dst, row + size_t(sx) * num_channels, sizeof(float) * num_channels);
++    }
++  });
++  return true;
+ }
+ 
+ bool PathTraceTile::set_pass_pixels(const string_view pass_name,

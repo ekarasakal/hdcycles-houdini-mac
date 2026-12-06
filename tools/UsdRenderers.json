@@ -1,0 +1,14 @@
+{
+    "HdCyclesPlugin": {
+        "valid": true,
+        "menulabel": "Cycles",
+        "depthstyle": "linear",
+        "restartrendersettings": [
+            "cycles:device",
+            "cycles:threads",
+            "cycles:viewport:pixel_size",
+            "cycles:viewport:low_res_start"
+        ],
+        "needsselection": true
+    }
+}

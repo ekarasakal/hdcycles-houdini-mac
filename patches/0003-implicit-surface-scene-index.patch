@@ -1,0 +1,129 @@
+Summary: USD spheres, cubes, cones, cylinders and capsules render instead of being missing.
+Add a scene index plugin converting implicit surfaces to meshes.
+Without it implicit prims are missing when Hydra scene indices are on.
+
+diff --git a/src/hydra/CMakeLists.txt b/src/hydra/CMakeLists.txt
+index 518863f04..6a9e21e0a 100644
+--- a/src/hydra/CMakeLists.txt
++++ b/src/hydra/CMakeLists.txt
+@@ -112,6 +112,8 @@ target_link_libraries(cycles_hydra
+ 
+ if(WITH_CYCLES_HYDRA_RENDER_DELEGATE)
+   set(SRC_HD_CYCLES_PLUGIN
++    implicit_surface_scene_index_plugin.h
++    implicit_surface_scene_index_plugin.cpp
+     plugin.h
+     plugin.cpp
+   )
+diff --git a/src/hydra/implicit_surface_scene_index_plugin.cpp b/src/hydra/implicit_surface_scene_index_plugin.cpp
+new file mode 100644
+index 000000000..b0475aea5
+--- /dev/null
++++ b/src/hydra/implicit_surface_scene_index_plugin.cpp
+@@ -0,0 +1,57 @@
++/* SPDX-FileCopyrightText: 2026 Blender Foundation
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++#include "hydra/implicit_surface_scene_index_plugin.h"
++
++#include <pxr/imaging/hd/retainedDataSource.h>
++#include <pxr/imaging/hd/sceneIndexPluginRegistry.h>
++#include <pxr/imaging/hd/tokens.h>
++#include <pxr/imaging/hdsi/implicitSurfaceSceneIndex.h>
++
++PXR_NAMESPACE_OPEN_SCOPE
++
++/* Must match displayName of the renderer plugin in plugInfo.json. */
++static const char *const renderer_display_name = "Cycles";
++
++TF_REGISTRY_FUNCTION(TfType)
++{
++  HdSceneIndexPluginRegistry::Define<HdCycles_ImplicitSurfaceSceneIndexPlugin>();
++}
++
++TF_REGISTRY_FUNCTION(HdSceneIndexPlugin)
++{
++  HdSceneIndexPluginRegistry::GetInstance().RegisterSceneIndexForRenderer(
++      renderer_display_name,
++      TfToken("HdCycles_ImplicitSurfaceSceneIndexPlugin"),
++      nullptr,
++      0,
++      HdSceneIndexPluginRegistry::InsertionOrderAtStart);
++}
++
++HdCycles_ImplicitSurfaceSceneIndexPlugin::HdCycles_ImplicitSurfaceSceneIndexPlugin() = default;
++
++HdSceneIndexBaseRefPtr HdCycles_ImplicitSurfaceSceneIndexPlugin::_AppendSceneIndex(
++    const HdSceneIndexBaseRefPtr &inputScene, const HdContainerDataSourceHandle & /*inputArgs*/)
++{
++  const HdDataSourceBaseHandle to_mesh = HdRetainedTypedSampledDataSource<TfToken>::New(
++      HdsiImplicitSurfaceSceneIndexTokens->toMesh);
++
++  const HdContainerDataSourceHandle args = HdRetainedContainerDataSource::New(
++      HdPrimTypeTokens->sphere,
++      to_mesh,
++      HdPrimTypeTokens->cube,
++      to_mesh,
++      HdPrimTypeTokens->cone,
++      to_mesh,
++      HdPrimTypeTokens->cylinder,
++      to_mesh,
++      HdPrimTypeTokens->capsule,
++      to_mesh,
++      HdPrimTypeTokens->plane,
++      to_mesh);
++
++  return HdsiImplicitSurfaceSceneIndex::New(inputScene, args);
++}
++
++PXR_NAMESPACE_CLOSE_SCOPE
+diff --git a/src/hydra/implicit_surface_scene_index_plugin.h b/src/hydra/implicit_surface_scene_index_plugin.h
+new file mode 100644
+index 000000000..81af60f02
+--- /dev/null
++++ b/src/hydra/implicit_surface_scene_index_plugin.h
+@@ -0,0 +1,24 @@
++/* SPDX-FileCopyrightText: 2026 Blender Foundation
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include "hydra/config.h"
++
++#include <pxr/imaging/hd/sceneIndexPlugin.h>
++
++PXR_NAMESPACE_OPEN_SCOPE
++
++/* Converts implicit surfaces (sphere, cube, cone, cylinder, capsule, plane) to meshes, as the
++ * Cycles delegate has no native support for them. */
++class HdCycles_ImplicitSurfaceSceneIndexPlugin final : public HdSceneIndexPlugin {
++ public:
++  HdCycles_ImplicitSurfaceSceneIndexPlugin();
++
++ protected:
++  HdSceneIndexBaseRefPtr _AppendSceneIndex(const HdSceneIndexBaseRefPtr &inputScene,
++                                           const HdContainerDataSourceHandle &inputArgs) override;
++};
++
++PXR_NAMESPACE_CLOSE_SCOPE
+diff --git a/src/hydra/resources/plugInfo.json b/src/hydra/resources/plugInfo.json
+index 94fe778ea..c73145c05 100644
+--- a/src/hydra/resources/plugInfo.json
++++ b/src/hydra/resources/plugInfo.json
+@@ -9,6 +9,14 @@
+                         ],
+                         "displayName": "Cycles",
+                         "priority": 0
++                    },
++                    "HdCycles_ImplicitSurfaceSceneIndexPlugin": {
++                        "bases": [
++                            "HdSceneIndexPlugin"
++                        ],
++                        "loadWithRenderer": "Cycles",
++                        "displayName": "Cycles implicit surfaces",
++                        "priority": 0
+                     }
+                 }
+             },

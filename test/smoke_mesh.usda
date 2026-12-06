@@ -1,0 +1,81 @@
+#usda 1.0
+(
+    upAxis = "Y"
+    metersPerUnit = 1
+    defaultPrim = "World"
+)
+
+def Xform "World"
+{
+    def Camera "cam"
+    {
+        float focalLength = 35
+        float horizontalAperture = 36
+        float verticalAperture = 24
+        float2 clippingRange = (0.1, 1000)
+        double3 xformOp:translate = (0, 0, 6)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Mesh "ball" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        uniform token subdivisionScheme = "none"
+        point3f[] points = [(-1,-1,0.5),(1,-1,0.5),(1,1,0.5),(-1,1,0.5),(-1,-1,-0.5),(1,-1,-0.5),(1,1,-0.5),(-1,1,-0.5)]
+        int[] faceVertexCounts = [4,4,4,4,4,4]
+        int[] faceVertexIndices = [0,1,2,3,5,4,7,6,4,0,3,7,1,5,6,2,3,2,6,7,4,5,1,0]
+        float3[] extent = [(-1, -1, -1), (1, 1, 1)]
+        rel material:binding = </World/mat>
+    }
+
+    def DistantLight "sun"
+    {
+        float inputs:intensity = 3
+        bool inputs:normalize = 1
+        float inputs:angle = 1
+        float3 xformOp:rotateXYZ = (-40, 30, 0)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+
+    def Material "mat"
+    {
+        token outputs:surface.connect = </World/mat/pbr.outputs:surface>
+
+        def Shader "pbr"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.8, 0.2, 0.1)
+            float inputs:roughness = 0.4
+            token outputs:surface
+        }
+    }
+}
+
+def Scope "Render"
+{
+    def RenderSettings "settings"
+    {
+        rel camera = </World/cam>
+        uniform int2 resolution = (640, 426)
+        rel products = </Render/product>
+    }
+
+    def RenderProduct "product"
+    {
+        rel camera = </World/cam>
+        uniform int2 resolution = (640, 426)
+        uniform token productType = "raster"
+        token productName = "smoke.exr"
+        rel orderedVars = </Render/color>
+    }
+
+    def RenderVar "color"
+    {
+        uniform token dataType = "color4f"
+        uniform string sourceName = "color"
+        custom string driver:parameters:aov:husk:name = "color"
+        custom string driver:parameters:aov:name = "color"
+        custom token driver:parameters:aov:format = "color4f"
+    }
+}

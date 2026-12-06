@@ -1,0 +1,26 @@
+hdCycles for Houdini on macOS
+Build scripts, patches, installer and tests for running Blender's Cycles renderer as a Hydra
+render delegate in SideFX Houdini (Solaris) on Apple Silicon Macs.
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This project is not made, endorsed or supported by the Blender Foundation or SideFX.
+Houdini, Solaris and Karma are trademarks of Side Effects Software Inc. Blender is a trademark of
+the Blender Foundation.
+
+The patches in patches/ change Cycles, (c) Blender Foundation and contributors, which is under
+the Apache License 2.0; parts of Cycles are under BSD-3-Clause, MIT and Zlib licenses, as marked
+in its source files. The Cycles source is downloaded by the build script and is not part of this
+repository.
+
+The built plugin (and the macOS installer) also contains:
+- Embree 4, (c) Intel Corporation. Apache License 2.0.
+- Open Image Denoise 2, (c) Intel Corporation and others. Apache License 2.0.
+- NanoVDB (part of OpenVDB), (c) Contributors to the OpenVDB Project. Apache License 2.0.
+- Zstandard, (c) Meta Platforms, Inc. and affiliates. BSD-3-Clause License.
+- sse2neon, (c) its contributors. MIT License.
+- fmt, (c) Victor Zverovich and contributors. MIT License.
+- Code generated from the headers of oneTBB (Apache License 2.0), OpenSubdiv (Apache License 2.0,
+  modified) and Boost (Boost Software License 1.0), as shipped with Houdini.
+Houdini's own libraries (USD, Python, MaterialX, OpenImageIO, OpenColorIO, OpenEXR, OpenSubdiv,
+OpenVDB, oneTBB) are used from the user's Houdini installation and are not included.

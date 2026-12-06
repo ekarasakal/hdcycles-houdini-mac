@@ -1,0 +1,12 @@
+#!/bin/bash
+. "$(dirname "$0")/common.sh"
+check_user
+if [ -n "$(version_dirs)" ]; then
+  [ -f "$MARKER" ] || fail "$ROOT holds plugin folders that were not made by this installer"
+  ! in_use || fail "Houdini is using the installed plugin. Quit Houdini and try again."
+  # Files of an older version must not stay behind
+  version_dirs | while IFS= read -r d; do rm -rf "$d" || exit 1; done || fail "cannot remove the old version"
+  rm -rf "$ROOT/patches" "$ROOT/tools" "$ROOT/licenses" || fail "cannot remove the old version"
+  say "removed the old version"
+fi
+exit 0

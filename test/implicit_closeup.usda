@@ -1,0 +1,88 @@
+#usda 1.0
+(
+    upAxis = "Y"
+    metersPerUnit = 1
+    defaultPrim = "World"
+)
+
+# Implicit shapes seen close, to check that their silhouettes and shading are smooth (as in Karma,
+# which renders them exactly). The sphere's edge crosses most of the frame.
+def Xform "World"
+{
+    def Camera "cam"
+    {
+        float focalLength = 50
+        float horizontalAperture = 36
+        float verticalAperture = 24
+        float2 clippingRange = (0.1, 1000)
+        double3 xformOp:translate = (0, 0, 4.2)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Sphere "sphere" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        double radius = 1.1
+        rel material:binding = </World/mat>
+        double3 xformOp:translate = (-0.9, 0.55, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def Cylinder "cyl" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        double height = 1.2
+        double radius = 0.5
+        uniform token axis = "X"
+        rel material:binding = </World/mat>
+        double3 xformOp:translate = (0.95, 0.75, 0)
+        float3 xformOp:rotateXYZ = (30, 0, 20)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+    }
+
+    def Cone "cone" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        double height = 1.0
+        double radius = 0.5
+        uniform token axis = "Y"
+        rel material:binding = </World/mat>
+        double3 xformOp:translate = (-0.55, -0.95, 0.3)
+        float3 xformOp:rotateXYZ = (20, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+    }
+
+    def Capsule "capsule" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        double height = 0.8
+        double radius = 0.35
+        uniform token axis = "Z"
+        rel material:binding = </World/mat>
+        double3 xformOp:translate = (1.0, -0.7, 0.2)
+        float3 xformOp:rotateXYZ = (0, 60, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+    }
+
+    def DistantLight "sun"
+    {
+        float inputs:intensity = 3
+        float inputs:angle = 1
+        float3 xformOp:rotateXYZ = (-40, 30, 0)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+
+    def DomeLight "env"
+    {
+        float inputs:intensity = 0.3
+    }
+
+    def Material "mat"
+    {
+        token outputs:surface.connect = </World/mat/pbr.outputs:surface>
+
+        def Shader "pbr"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.8, 0.2, 0.1)
+            float inputs:roughness = 0.25
+            token outputs:surface
+        }
+    }
+}

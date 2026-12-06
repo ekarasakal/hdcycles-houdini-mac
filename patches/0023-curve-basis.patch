@@ -1,0 +1,419 @@
+Summary: Hair and other curves keep their exact shape: B-spline, Bezier, Catmull-Rom (any wrap) and linear curves render as in Karma.
+hydra: follow the curve basis and wrap.
+
+Cycles curves are Catmull-Rom through their keys, and the delegate used the control points as keys
+whatever the basis. B-spline hair, Houdini's default, came out longer than in Karma (its ends
+reach the end control points), Bezier curves went through their handles and periodic curves
+stayed open.
+
+Cubic curves now become keys sampled on the true curve: at the start and middle of each segment
+for bspline and catmullRom (nonperiodic, pinned, periodic), and six a segment for bezier, close to
+the segment ends to keep corners. Vertex and varying primvars and widths are resampled the same
+way, through curveIndices when there are any. Linear curves are Cycles' linear thick curves, so
+their corners stay sharp.
+diff --git a/src/hydra/curves.cpp b/src/hydra/curves.cpp
+--- a/src/hydra/curves.cpp
++++ b/src/hydra/curves.cpp
+@@ -9,6 +9,8 @@
+ #include "scene/hair.h"
+ #include "util/types_float3.h"
+ 
++#include <algorithm>
++
+ #include <pxr/imaging/hd/basisCurvesSchema.h>
+ #include <pxr/imaging/hd/basisCurvesTopologySchema.h>
+ 
+@@ -71,10 +73,26 @@
+ 
+   const auto &points = value.UncheckedGet<VtVec3fArray>();
+ 
+-  TF_VERIFY(points.size() >= _geom->num_keys());
+-
+   static_assert(sizeof(GfVec3f) == sizeof(packed_float3));
+ 
++  if (!_vertexMap.Empty()) {
++    if (!TF_VERIFY(points.size() >= _vertexMap.sourceCount)) {
++      return;
++    }
++    PopulatePositions(primvars,
++                      sceneDelegate->GetRenderIndex().GetRenderDelegate()->GetRenderParam(),
++                      _geom,
++                      _geom->attributes.find(ATTR_STD_POSITION),
++                      _vertexMap.sourceCount,
++                      [this](const VtVec3fArray &cvs) {
++                        return _vertexMap.Apply(VtValue(cvs)).UncheckedGet<VtVec3fArray>();
++                      });
++    _geom->tag_position_modified();
++    return;
++  }
++
++  TF_VERIFY(points.size() >= _geom->num_keys());
++
+   PopulatePositions(primvars,
+                     sceneDelegate->GetRenderIndex().GetRenderDelegate()->GetRenderParam(),
+                     _geom,
+@@ -95,9 +113,24 @@
+     return;
+   }
+ 
+-  const auto &widths = value.UncheckedGet<VtFloatArray>();
++  VtFloatArray widths = value.UncheckedGet<VtFloatArray>();
+   float *radius = _geom->get_radius_for_write();
+ 
++  const KeyMap &map = interpolation == HdInterpolationVarying ? _varyingMap : _vertexMap;
++  if ((interpolation == HdInterpolationVertex || interpolation == HdInterpolationVarying) &&
++      !map.Empty())
++  {
++    if (widths.size() < map.sourceCount) {
++      TF_WARN("Too few widths for %s", GetId().GetText());
++      return;
++    }
++    widths = map.Apply(VtValue(widths)).UncheckedGet<VtFloatArray>();
++    for (size_t i = 0; i < _geom->num_keys(); ++i) {
++      radius[i] = widths[i] * 0.5f;
++    }
++    return;
++  }
++
+   if (interpolation == HdInterpolationConstant) {
+     TF_VERIFY(widths.size() == 1);
+ 
+@@ -107,8 +140,10 @@
+       radius[i] = constantRadius;
+     }
+   }
+-  else if (interpolation == HdInterpolationVertex) {
+-    TF_VERIFY(widths.size() == _geom->num_keys());
++  else if (interpolation == HdInterpolationVertex || interpolation == HdInterpolationVarying) {
++    if (!TF_VERIFY(widths.size() == _geom->num_keys())) {
++      return;
++    }
+ 
+     for (size_t i = 0; i < _geom->num_keys(); ++i) {
+       radius[i] = widths[i] * 0.5f;
+@@ -168,7 +203,24 @@
+         if (std == ATTR_STD_VERTEX_NORMAL) {
+           elem = ATTR_ELEMENT_CURVE_KEY_NORMAL;
+         }
+-        ApplyPrimvars(_geom->attributes, name, value, elem, std);
++        VtValue keyed = value;
++        const KeyMap &map = interpolation.first == HdInterpolationVarying ? _varyingMap :
++                                                                             _vertexMap;
++        if (elem != ATTR_ELEMENT_CURVE && elem != ATTR_ELEMENT_OBJECT && !map.Empty()) {
++          if (value.GetArraySize() < map.sourceCount) {
++            TF_WARN("Primvar %s of %s has %zu values, expected %zu",
++                    primvarName.GetText(),
++                    GetId().GetText(),
++                    value.GetArraySize(),
++                    map.sourceCount);
++            continue;
++          }
++          keyed = map.Apply(value);
++          if (keyed.IsEmpty()) {
++            continue;
++          }
++        }
++        ApplyPrimvars(_geom->attributes, name, keyed, elem, std);
+       }
+     }
+   }
+@@ -206,17 +258,157 @@
+   const HdBasisCurvesTopology topology(
+       curveType, curveBasis, curveWrap, curveVertexCounts, curveIndices);
+ 
+-  _geom->resize_curves(topology.GetNumCurves(), topology.CalculateNeededNumberOfControlPoints());
++  _vertexMap = KeyMap();
++  _varyingMap = KeyMap();
++  std::vector<int> keyCounts;
++
++  {
++    const bool linear = curveType != HdTokens->cubic;
++    const bool bezier = !linear && curveBasis == HdTokens->bezier;
++    const bool bspline = !linear && curveBasis == HdTokens->bspline;
++    const bool periodic = curveWrap == HdTokens->periodic;
++    const bool pinned = curveWrap == HdTokens->pinned && !bezier && !linear;
++
++    /* Weights of the four control points of a segment at t. catmullRom, and any other basis. */
++    const auto weights = [&](const float t, float w[4]) {
++      const float t2 = t * t, t3 = t2 * t, u = 1.0f - t;
++      if (linear) {
++        w[0] = u, w[1] = t, w[2] = 0.0f, w[3] = 0.0f;
++      }
++      else if (bezier) {
++        w[0] = u * u * u, w[1] = 3 * t * u * u, w[2] = 3 * t2 * u, w[3] = t3;
++      }
++      else if (bspline) {
++        w[0] = u * u * u / 6, w[1] = (3 * t3 - 6 * t2 + 4) / 6;
++        w[2] = (-3 * t3 + 3 * t2 + 3 * t + 1) / 6, w[3] = t3 / 6;
++      }
++      else {
++        w[0] = 0.5f * (-t3 + 2 * t2 - t), w[1] = 0.5f * (3 * t3 - 5 * t2 + 2);
++        w[2] = 0.5f * (-3 * t3 + 4 * t2 + t), w[3] = 0.5f * (t3 - t2);
++      }
++    };
++    /* Where keys go in each segment. Bspline and Catmull-Rom are smooth at the segment ends, so
++     * two keys a segment follow them closely. A bezier curve may have corners there: keys close
++     * to each end keep them sharp. Linear curves are Cycles' linear thick curves, with their
++     * control points as keys. */
++    std::vector<float> samples = {0.0f, 0.5f};
++    if (bezier) {
++      samples = {0.0f, 0.04f, 0.25f, 0.5f, 0.75f, 0.96f};
++    }
++    else if (linear) {
++      samples = {0.0f};
++    }
++    _geom->curve_shape = linear ? CURVE_THICK_LINEAR : CURVE_RIBBON;
++    const int step = bezier ? 3 : 1;
++
++    std::vector<std::pair<int, float>> key;
++    /* Control point j of a curve (pinned: -1 and n are mirrored phantoms), added with weight w. */
++    const auto add_cv = [&](const int offset, const int n, int j, const float w) {
++      const auto source = [&](const int i) {
++        const int v = offset + i;
++        return curveIndices.empty() ? v : curveIndices[v];
++      };
++      if (w == 0.0f) {
++        return;
++      }
++      if (n < 2) {
++        key.emplace_back(source(0), w);
++        return;
++      }
++      if (periodic) {
++        key.emplace_back(source(((j % n) + n) % n), w);
++      }
++      else if (j < 0) {
++        key.emplace_back(source(0), 2 * w), key.emplace_back(source(1), -w);
++      }
++      else if (j >= n) {
++        key.emplace_back(source(n - 1), 2 * w), key.emplace_back(source(n - 2), -w);
++      }
++      else {
++        key.emplace_back(source(j), w);
++      }
++    };
++    const auto push = [&](KeyMap &map) {
++      map.first.push_back(int(map.entries.size()));
++      map.entries.insert(map.entries.end(), key.begin(), key.end());
++      key.clear();
++    };
++
++    int offset = 0, varyingOffset = 0;
++    for (const int n : curveVertexCounts) {
++      int segments;
++      if (linear) {
++        segments = periodic ? n : n - 1;
++      }
++      else if (bezier) {
++        segments = periodic ? n / 3 : (n - 1) / 3;
++      }
++      else {
++        segments = periodic ? n : pinned ? n - 1 : n - 3;
++      }
++      const int first = pinned ? -1 : 0;
++      if (segments < 1) {
++        /* Too few control points for the basis: use them as they are. */
++        for (int j = 0; j < n; ++j) {
++          add_cv(offset, n, j, 1.0f), push(_vertexMap);
++          key.emplace_back(varyingOffset + std::min(j, std::max(segments, 0)), 1.0f);
++          push(_varyingMap);
++        }
++        keyCounts.push_back(n);
++        offset += n;
++        varyingOffset += periodic ? std::max(segments, 1) : segments + 1;
++        continue;
++      }
++      const int varyingCount = periodic ? segments : segments + 1;
++      const auto varying = [&](const int k) { return varyingOffset + k % varyingCount; };
++      int keys = 0;
++      for (int k = 0; k <= segments; ++k) {
++        const bool end = k == segments;
++        const int base = first + (end ? k - 1 : k) * step;
++        for (const float t : samples) {
++          if (end && t > 0.0f) {
++            break;
++          }
++          float w[4];
++          weights(end ? 1.0f : t, w);
++          for (int i = 0; i < 4; ++i) {
++            add_cv(offset, n, base + i, w[i]);
++          }
++          push(_vertexMap);
++          if (end) {
++            key.emplace_back(varying(k), 1.0f);
++          }
++          else {
++            key.emplace_back(varying(k), 1.0f - t);
++            key.emplace_back(varying(k + 1), t);
++          }
++          push(_varyingMap);
++          ++keys;
++        }
++      }
++      keyCounts.push_back(keys);
++      offset += n;
++      varyingOffset += varyingCount;
++    }
++    _vertexMap.first.push_back(int(_vertexMap.entries.size()));
++    _varyingMap.first.push_back(int(_varyingMap.entries.size()));
++    _vertexMap.sourceCount = topology.CalculateNeededNumberOfControlPoints();
++    _varyingMap.sourceCount = size_t(varyingOffset);
++  }
+ 
+-  const VtIntArray vertCounts = topology.GetCurveVertexCounts();
++  size_t numKeys = 0;
++  for (const int count : keyCounts) {
++    numKeys += count;
++  }
++  _geom->resize_curves(keyCounts.size(), numKeys);
+ 
+   int *curve_first_key = _geom->get_curve_first_key().data();
+ 
+-  for (int curve = 0, key = 0; curve < topology.GetNumCurves(); ++curve) {
++  for (size_t curve = 0, key = 0; curve < keyCounts.size(); ++curve) {
+     // Always reference shader at index zero, which is the primitive material
+-    curve_first_key[curve] = key;
++    curve_first_key[curve] = int(key);
+ 
+-    key += vertCounts[curve];
++    key += keyCounts[curve];
+   }
+ 
+   std::ranges::fill(_geom->get_curve_shader(), 0);
+@@ -225,4 +417,45 @@
+   _geom->tag_curve_shader_modified();
+ }
+ 
++namespace {
++
++template<typename T>
++bool ApplyKeyMap(const VtValue &value,
++                 const std::vector<int> &first,
++                 const std::vector<std::pair<int, float>> &entries,
++                 VtValue *out)
++{
++  if (!value.IsHolding<VtArray<T>>()) {
++    return false;
++  }
++  const VtArray<T> &src = value.UncheckedGet<VtArray<T>>();
++  VtArray<T> keys(first.size() - 1);
++  T *data = keys.data();
++  for (size_t k = 0; k + 1 < first.size(); ++k) {
++    T v(0.0f);
++    for (int e = first[k]; e < first[k + 1]; ++e) {
++      v += src[entries[e].first] * entries[e].second;
++    }
++    data[k] = v;
++  }
++  *out = VtValue(std::move(keys));
++  return true;
++}
++
++}  // namespace
++
++VtValue HdCyclesCurves::KeyMap::Apply(const VtValue &value) const
++{
++  VtValue out;
++  if (ApplyKeyMap<float>(value, first, entries, &out) ||
++      ApplyKeyMap<GfVec2f>(value, first, entries, &out) ||
++      ApplyKeyMap<GfVec3f>(value, first, entries, &out) ||
++      ApplyKeyMap<GfVec4f>(value, first, entries, &out))
++  {
++    return out;
++  }
++  TF_WARN("Curve primvar of type %s is not supported", value.GetTypeName().c_str());
++  return VtValue();
++}
++
+ HDCYCLES_NAMESPACE_CLOSE_SCOPE
+diff --git a/src/hydra/curves.h b/src/hydra/curves.h
+--- a/src/hydra/curves.h
++++ b/src/hydra/curves.h
+@@ -8,8 +8,12 @@
+ #include "hydra/config.h"
+ #include "hydra/geometry.h"
+ 
++#include <pxr/base/vt/value.h>
+ #include <pxr/imaging/hd/basisCurves.h>
+ 
++#include <utility>
++#include <vector>
++
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+ class HdCyclesCurves final : public HdCyclesGeometry<PXR_NS::HdBasisCurves, CCL_NS::Hair> {
+@@ -32,6 +36,18 @@
+   void PopulatePrimvars(PXR_NS::HdSceneDelegate *sceneDelegate);
+ 
+   void PopulateTopology(PXR_NS::HdSceneDelegate *sceneDelegate);
++
++  /* Cycles curves are Catmull-Rom through their keys. Cubic Hydra curves (bezier, bspline,
++   * catmullRom, any wrap) become keys at the start and middle of each segment and at the end,
++   * each a weighted sum of control points (vertex) or of segment end values (varying). */
++  struct KeyMap {
++    std::vector<int> first;                    /* per key, into entries; one past the end last */
++    std::vector<std::pair<int, float>> entries; /* source index, weight */
++    size_t sourceCount = 0;
++    bool Empty() const { return first.empty(); }
++    PXR_NS::VtValue Apply(const PXR_NS::VtValue &value) const;
++  };
++  KeyMap _vertexMap, _varyingMap;
+ };
+ 
+ HDCYCLES_NAMESPACE_CLOSE_SCOPE
+diff --git a/src/hydra/util.cpp b/src/hydra/util.cpp
+--- a/src/hydra/util.cpp
++++ b/src/hydra/util.cpp
+@@ -143,12 +143,20 @@
+                        const HdRenderParam *renderParam,
+                        Geometry *geom,
+                        Attribute *attr,
+-                       const size_t count)
++                       const size_t count,
++                       const std::function<VtVec3fArray(const VtVec3fArray &)> &remap)
+ {
+   const HdCyclesSession *const session = static_cast<const HdCyclesSession *>(renderParam);
+   const HdCyclesMotion &motion = session->motion;
+ 
+   const auto write = [&](const int attrStep, const VtVec3fArray &points) {
++    if (remap) {
++      const VtVec3fArray keys = remap(points);
++      std::copy_n(reinterpret_cast<const packed_float3 *>(keys.data()),
++                  keys.size(),
++                  attr->data_for_write<packed_float3>(attrStep));
++      return;
++    }
+     std::copy_n(reinterpret_cast<const packed_float3 *>(points.data()),
+                 std::min(points.size(), count),
+                 attr->data_for_write<packed_float3>(attrStep));
+diff --git a/src/hydra/util.h b/src/hydra/util.h
+--- a/src/hydra/util.h
++++ b/src/hydra/util.h
+@@ -14,6 +14,9 @@
+ #include <pxr/imaging/hd/primvarsSchema.h>
+ #include <pxr/imaging/hd/sceneIndex.h>
+ #include <pxr/base/vt/array.h>
++#include <pxr/base/vt/types.h>
++
++#include <functional>
+ #include <pxr/imaging/hd/renderDelegate.h>
+ #include <pxr/imaging/hd/timeSampleArray.h>
+ #include <pxr/imaging/hd/types.h>
+@@ -112,12 +115,15 @@
+                       size_t count,
+                       PXR_NS::VtVec3fArray *points);
+ 
+-/* Set position attribute from points over time, or only at the frame without motion. */
++/* Set position attribute from points over time, or only at the frame without motion. count is
++ * the number of points to read; remap, if given, turns them into the attribute's values. */
+ void PopulatePositions(const PXR_NS::HdPrimvarsSchema &primvars,
+                        const PXR_NS::HdRenderParam *renderParam,
+                        CCL_NS::Geometry *geom,
+                        CCL_NS::Attribute *attr,
+-                       size_t count);
++                       size_t count,
++                       const std::function<PXR_NS::VtVec3fArray(const PXR_NS::VtVec3fArray &)>
++                           &remap = nullptr);
+ 
+ /* Convert a Hydra primvar value to a Cycles attribute. */
+ void ApplyPrimvars(CCL_NS::AttributeSet &attributes,

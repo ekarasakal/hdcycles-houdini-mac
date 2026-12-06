@@ -1,0 +1,118 @@
+#!/bin/bash
+# For each Houdini version in the package (21.0, 22.0) that is installed on this Mac: check that
+# the plugin loads and renders in each of its builds, which also compiles the Metal kernels, then
+# write the package file into that version's Houdini preferences. A build where the check fails
+# gets a notice instead of the plugin; the other builds and versions are still set up.
+. "$(dirname "$0")/common.sh"
+check_user
+echo "$VERSIONS" > "$MARKER"
+# The Installer's sandbox TMPDIR and working folder are deleted afterwards
+cd "$HOME" || cd /
+LIMIT="${HDCYCLES_PRECOMPILE_TIMEOUT:-1800}"
+
+# Render the precompile scene with one Houdini build. 0: it works, 1: it fails, 2: stopped after
+# LIMIT seconds (most likely a slow first kernel compile, not a broken plugin)
+check_build() {
+  local res="$1" version="$2" pid waited=0
+  env -u TMPDIR "$ROOT/tools/precompile_metal.sh" "$res" "$ROOT/houdini$version/packages" \
+    >> "$LOG" 2>&1 < /dev/null &
+  pid=$!
+  while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt "$LIMIT" ]; do sleep 2; waited=$((waited + 2)); done
+  if kill -0 "$pid" 2>/dev/null; then
+    pkill -TERM -P "$pid" 2>/dev/null; kill -TERM "$pid" 2>/dev/null
+    return 2
+  fi
+  wait "$pid" && return 0
+  return 1
+}
+
+# The package file: the plugin on HOUDINI_PATH in the builds of VERSION except FAILED (a list of
+# builds), a notice in the others
+write_package() {
+  local version="$1" failed="$2" file dir new next ok bad b backup
+  file="$(package_of "$version")"; dir="$(dirname "$file")"; next="$(next_version "$version")"
+  ok="houdini_version >= '$version' and houdini_version < '$next'"
+  bad="houdini_version < '$version' or houdini_version >= '$next'"
+  for b in $failed; do ok="$ok and houdini_version != '$b'"; bad="$bad or houdini_version == '$b'"; done
+  mkdir -p "$dir" 2>/dev/null
+  if ! new="$(mktemp "$dir/.cycles.XXXXXX" 2>/dev/null)"; then
+    write_env "$version" "$failed"; return
+  fi
+  remove_env_block "$(env_of "$version")" || say "WARNING: cannot remove the hdCycles lines from $(env_of "$version")"
+  chmod 644 "$new"
+  cat > "$new" <<J
+{
+  "env": [
+    {
+      "CYCLES_ROOT": {
+        "value": "$ROOT/houdini$version/houdini",
+        "method": "replace"
+      }
+    },
+    {
+      "CYCLES_DEVICE": "METAL"
+    }
+  ],
+  "hpath": [
+    { "$ok": "\$CYCLES_ROOT" },
+    { "$bad": "\$CYCLES_ROOT/mismatch" }
+  ]
+}
+J
+  if [ -e "$file" ] && ! cmp -s "$new" "$file"; then
+    backup="$file.backup-$(date +%Y%m%d-%H%M%S)"
+    while [ -e "$backup" ]; do backup="$backup+"; done
+    cp -p "$file" "$backup" && say "kept the old package file as $backup"
+  fi
+  mv -f "$new" "$file" || { say "WARNING: cannot write $file"; return 1; }
+  say "wrote $file"
+}
+
+# The fallback for a packages folder this user cannot write: the same settings in houdini.env.
+# It cannot leave out single builds, so a failed build only gets a warning there.
+write_env() {
+  local version="$1" failed="$2" file backup
+  file="$(env_of "$version")"
+  say "$(dirname "$(package_of "$version")") is not writable (owner: $(stat -f %Su "$(dirname "$(package_of "$version")")" 2>/dev/null)), so hdCycles is added to $file instead"
+  [ -z "$failed" ] || say "WARNING: in houdini.env the plugin cannot be left out of Houdini$failed; it may not work there"
+  if [ -f "$file" ]; then
+    backup="$file.backup-$(date +%Y%m%d-%H%M%S)"
+    cp -p "$file" "$backup" && say "kept the old houdini.env as $backup"
+    remove_env_block "$file" || { say "WARNING: cannot change $file"; return 1; }
+  fi
+  { [ ! -s "$file" ] || [ -z "$(tail -c1 "$file")" ] || echo
+    echo "$ENV_BEGIN"
+    echo "CYCLES_ROOT = \"$ROOT/houdini$version/houdini\""
+    echo "CYCLES_DEVICE = METAL"
+    echo "HOUDINI_PATH = \"\$CYCLES_ROOT;\$HOUDINI_PATH\""
+    echo "$ENV_END"; } >> "$file" || { say "WARNING: cannot write $file"; return 1; }
+  say "wrote the hdCycles lines into $file"
+}
+
+ready=""
+for version in $VERSIONS; do
+  [ -f "$ROOT/houdini$version/houdini/dso/usd/hdCycles.dylib" ] || fail "the plugin for Houdini $version is not in $ROOT"
+  builds="$(houdinis_of "$version")"
+  if [ -z "$builds" ]; then
+    say "no Houdini $version found, skipped (install it, then run this installer again)"
+    continue
+  fi
+  failed=""; working=""
+  while IFS=$'\t' read -r build res; do
+    say "checking Houdini $build ($res); the first check compiles the Metal kernels, a few minutes"
+    check_build "$res" "$version"
+    case $? in
+      0) say "Houdini $build: the plugin loads and renders"; working="$working $build";;
+      2) say "WARNING: Houdini $build: the check took over $LIMIT s and was stopped; the plugin is set up anyway. Run \"Precompile Metal Kernels.command\" in $ROOT"
+         working="$working $build";;
+      *) say "WARNING: Houdini $build: the plugin does not load or render there (see $LOG), it is left out for this build"
+         failed="$failed $build";;
+    esac
+  done <<< "$builds"
+  if [ -n "$working" ] && write_package "$version" "$failed"; then
+    ready="$ready$working"
+  fi
+done
+[ -n "$ready" ] || fail "hdCycles works with Houdini $(echo $VERSIONS | sed 's/ / and /g'), and none of their builds was found or passed the check. See $LOG"
+say "hdCycles is ready for Houdini$ready"
+exit 0

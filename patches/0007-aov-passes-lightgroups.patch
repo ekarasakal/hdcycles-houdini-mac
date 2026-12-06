@@ -1,0 +1,297 @@
+Summary: Adds Cycles' light and data AOVs (diffuse, glossy, normal, UV, motion, ...) and light groups.
+Add Cycles light and data passes and light groups as AOVs.
+Keeps UVs on meshes for the UV pass and sets the camera's pre/post field of view for the motion
+pass.
+
+diff --git a/src/hydra/light.cpp b/src/hydra/light.cpp
+index 90506dd..d55d167 100644
+--- a/src/hydra/light.cpp
++++ b/src/hydra/light.cpp
+@@ -33,9 +33,28 @@ extern Transform convert_transform(const GfMatrix4d &matrix);
+ TF_DEFINE_PRIVATE_TOKENS(_tokens,
+     (visibleInPrimaryRay)
+     (falloff)
++    ((lightgroup, "cycles:lightgroup"))
++    ((inputsLightgroup, "inputs:cycles:lightgroup"))
+ );
+ // clang-format on
+ 
++/* Light group name, from the "inputs:cycles:lightgroup" or "cycles:lightgroup" attribute of the
++ * light as a string or token. */
++static std::string GetLightGroup(const HdContainerDataSourceHandle &lightDs)
++{
++  for (const TfToken &name : {_tokens->inputsLightgroup, _tokens->lightgroup}) {
++    const TfToken token = GetTypedValue<TfToken>(lightDs, name);
++    if (!token.IsEmpty()) {
++      return token.GetString();
++    }
++    const std::string value = GetTypedValue<std::string>(lightDs, name);
++    if (!value.empty()) {
++      return value;
++    }
++  }
++  return std::string();
++}
++
+ HdCyclesLight::HdCyclesLight(const SdfPath &sprimId, const TfToken &lightType)
+     : HdLight(sprimId), _lightType(lightType)
+ {
+@@ -194,6 +213,8 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
+       strength = zero_float3();
+     }
+ 
++    _object->set_lightgroup(ustring(GetLightGroup(lightDs)));
++
+     _light->set_strength(strength);
+     _light->set_is_enabled(visible);
+ 
+diff --git a/src/hydra/mesh.cpp b/src/hydra/mesh.cpp
+index 55b43d6..88760f7 100644
+--- a/src/hydra/mesh.cpp
++++ b/src/hydra/mesh.cpp
+@@ -394,7 +394,8 @@ void HdCyclesMesh::PopulatePrimvars(HdSceneDelegate *sceneDelegate)
+       }
+ 
+       // Skip attributes that are not needed
+-      if ((std != ATTR_STD_NONE && _geom->need_attribute(scene, std)) ||
++      // UVs are always kept, the UV pass is only known after the first sync
++      if (std == ATTR_STD_UV || (std != ATTR_STD_NONE && _geom->need_attribute(scene, std)) ||
+           _geom->need_attribute(scene, name))
+       {
+         /* Constant texture coordinates may be scalars; attribute storage uses arrays. */
+diff --git a/src/hydra/output_driver.cpp b/src/hydra/output_driver.cpp
+index f0b40d3..2fe9f81 100644
+--- a/src/hydra/output_driver.cpp
++++ b/src/hydra/output_driver.cpp
+@@ -41,9 +41,30 @@ bool HdCyclesOutputDriver::update_render_tile(const Tile &tile)
+         continue;  // Skip invalid AOV bindings
+       }
+ 
+-      const size_t channels = HdGetComponentCount(format);
++      const size_t bufferChannels = HdGetComponentCount(format);
++      // Request a channel count the pass can be read with, when the buffer has a different one
++      size_t channels = bufferChannels;
++      PassType type = PASS_NONE;
++      ustring lightgroup;
++      if (FindCyclesPass(aovBinding.aovName, &type, &lightgroup)) {
++        const size_t passChannels = Pass::get_info(
++                                        type, PassMode::NOISY, false, !lightgroup.empty())
++                                        .num_components;
++        if (type == PASS_COMBINED) {
++          channels = std::max(channels, size_t(3));
++        }
++        else if (passChannels == 3) {
++          channels = std::max(channels, size_t(3));
++        }
++        else if (passChannels == 4) {
++          channels = 4;
++        }
++        else if (channels == 2) {
++          channels = 1;
++        }
++      }
+       // Avoid extra copy by mapping render buffer directly when dimensions/format match the tile
+-      if (tile.offset.x == 0 && tile.offset.y == 0 && tile.size.x == renderBuffer->GetWidth() &&
++      if (channels == bufferChannels && tile.offset.x == 0 && tile.offset.y == 0 && tile.size.x == renderBuffer->GetWidth() &&
+           tile.size.y == renderBuffer->GetHeight() &&
+           (format >= HdFormatFloat32 && format <= HdFormatFloat32Vec4))
+       {
+diff --git a/src/hydra/render_delegate.cpp b/src/hydra/render_delegate.cpp
+index 10bda9c..ba9a59c 100644
+--- a/src/hydra/render_delegate.cpp
++++ b/src/hydra/render_delegate.cpp
+@@ -393,6 +393,20 @@ HdAovDescriptor HdCyclesDelegate::GetDefaultAovDescriptor(const TfToken &name) c
+     return HdAovDescriptor(HdFormatInt32, false, VtValue(-1));
+   }
+ 
++  PassType type = PASS_NONE;
++  ustring lightgroup;
++  if (FindCyclesPass(name, &type, &lightgroup)) {
++    const PassInfo info = Pass::get_info(type, PassMode::NOISY, false, !lightgroup.empty());
++    switch (info.num_components) {
++      case 1:
++        return HdAovDescriptor(HdFormatFloat32, false, VtValue(0.0f));
++      case 3:
++        return HdAovDescriptor(HdFormatFloat32Vec3, false, VtValue(GfVec3f(0.0f)));
++      default:
++        return HdAovDescriptor(HdFormatFloat32Vec4, false, VtValue(GfVec4f(0.0f)));
++    }
++  }
++
+   return HdAovDescriptor();
+ }
+ 
+diff --git a/src/hydra/render_pass.cpp b/src/hydra/render_pass.cpp
+index 7cdfc0b..c7cb074 100644
+--- a/src/hydra/render_pass.cpp
++++ b/src/hydra/render_pass.cpp
+@@ -132,6 +132,10 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
+                                           scene->camera);
+     }
+ 
++    // There is no animated field of view, the motion pass would otherwise use the default values
++    scene->camera->set_fov_pre(scene->camera->get_fov());
++    scene->camera->set_fov_post(scene->camera->get_fov());
++
+     // Reset session if the session, scene, camera or AOV bindings changed
+     if (scene->need_reset() || settingsVersion != _lastSettingsVersion) {
+       _lastSettingsVersion = settingsVersion;
+diff --git a/src/hydra/session.cpp b/src/hydra/session.cpp
+index 9c5c558..3ae051b 100644
+--- a/src/hydra/session.cpp
++++ b/src/hydra/session.cpp
+@@ -24,10 +24,69 @@ const std::unordered_map<TfToken, PassType, TfToken::HashFunctor> kAovToPass = {
+     {HdAovTokens->normal, PASS_NORMAL},
+     {HdAovTokens->primId, PASS_OBJECT_ID},
+     {HdAovTokens->instanceId, PASS_AOV_VALUE},
++    // Light passes. Direct and indirect passes do not include the matching color pass, so
++    // beauty = (direct + indirect) * color, summed over diffuse, glossy and transmission, plus
++    // volume, emission and background.
++    {TfToken("diffuse_direct"), PASS_DIFFUSE_DIRECT},
++    {TfToken("diffuse_indirect"), PASS_DIFFUSE_INDIRECT},
++    {TfToken("diffuse_color"), PASS_DIFFUSE_COLOR},
++    {TfToken("glossy_direct"), PASS_GLOSSY_DIRECT},
++    {TfToken("glossy_indirect"), PASS_GLOSSY_INDIRECT},
++    {TfToken("glossy_color"), PASS_GLOSSY_COLOR},
++    {TfToken("transmission_direct"), PASS_TRANSMISSION_DIRECT},
++    {TfToken("transmission_indirect"), PASS_TRANSMISSION_INDIRECT},
++    {TfToken("transmission_color"), PASS_TRANSMISSION_COLOR},
++    {TfToken("volume_direct"), PASS_VOLUME_DIRECT},
++    {TfToken("volume_indirect"), PASS_VOLUME_INDIRECT},
++    {TfToken("emission"), PASS_EMISSION},
++    {TfToken("background"), PASS_BACKGROUND},
++    {TfToken("ao"), PASS_AO},
++    // Data passes
++    {TfToken("mist"), PASS_MIST},
++    {TfToken("position"), PASS_POSITION},
++    {TfToken("uv"), PASS_UV},
++    {TfToken("motion"), PASS_MOTION},
++    {TfToken("roughness"), PASS_ROUGHNESS},
++    {TfToken("albedo"), PASS_DENOISING_ALBEDO},
++    {TfToken("denoising_albedo"), PASS_DENOISING_ALBEDO},
++    {TfToken("denoising_normal"), PASS_DENOISING_NORMAL},
+ };
+ 
++const std::string kCyclesPrefix = "cycles:";
++const std::string kLightGroupPrefix = "lightgroup:";
++
+ }  // namespace
+ 
++bool FindCyclesPass(const TfToken &aovName, PassType *type, ustring *lightgroup)
++{
++  std::string name = aovName.GetString();
++  if (name.rfind(kCyclesPrefix, 0) == 0) {
++    name = name.substr(kCyclesPrefix.size());
++  }
++
++  // Houdini uses the RenderVar's driver:parameters:aov:name, where ":" is not practical
++  if (name.rfind("lightgroup_", 0) == 0) {
++    name[kLightGroupPrefix.size() - 1] = ':';
++  }
++
++  if (name.rfind(kLightGroupPrefix, 0) == 0) {
++    if (name.size() == kLightGroupPrefix.size()) {
++      return false;
++    }
++    *type = PASS_COMBINED;
++    *lightgroup = ustring(name.substr(kLightGroupPrefix.size()));
++    return true;
++  }
++
++  const auto it = kAovToPass.find(TfToken(name));
++  if (it == kAovToPass.end()) {
++    return false;
++  }
++  *type = it->second;
++  *lightgroup = ustring();
++  return true;
++}
++
+ SceneLock::SceneLock(const HdRenderParam *renderParam)
+     : scene(static_cast<const HdCyclesSession *>(renderParam)->session->scene.get()),
+       sceneLock(scene->mutex)
+@@ -153,6 +212,7 @@ void HdCyclesSession::UpdateScene()
+       Light *light = static_cast<Light *>(object->get_geometry());
+       if (light->is_background_light()) {
+         background_light = light;
++        scene->background->set_lightgroup(object->get_lightgroup());
+         break;
+       }
+     }
+@@ -160,6 +220,7 @@ void HdCyclesSession::UpdateScene()
+     if (!background_light) {
+       scene->background->set_shader(scene->default_background);
+       scene->background->set_transparent(true);
++      scene->background->set_lightgroup(ustring());
+ 
+       /* Set background color depending to non-zero value if there are no
+        * lights in the scene, to match behavior of other renderers. */
+@@ -189,21 +250,38 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
+ 
+   // Update passes with requested AOV bindings
+   _aovBindings = aovBindings;
++
++  // Unnamed combined passes that Cycles adds (for denoising and adaptive sampling) are merged into
++  // any other noisy combined pass, so make sure that is not a light group
+   for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
+-    const auto cyclesAov = kAovToPass.find(aovBinding.aovName);
+-    if (cyclesAov == kAovToPass.end()) {
++    PassType type = PASS_NONE;
++    ustring lightgroup;
++    if (FindCyclesPass(aovBinding.aovName, &type, &lightgroup) && !lightgroup.empty()) {
++      Pass *pass = scene->create_node<Pass>();
++      pass->set_type(PASS_COMBINED);
++      pass->set_mode(PassMode::NOISY);
++      pass->set_name(ustring("__combined_noisy"));
++      break;
++    }
++  }
++
++  for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
++    PassType type = PASS_NONE;
++    ustring lightgroup;
++    if (!FindCyclesPass(aovBinding.aovName, &type, &lightgroup)) {
+       // TODO: Use PASS_AOV_COLOR and PASS_AOV_VALUE for these?
+       TF_WARN("Unknown pass %s", aovBinding.aovName.GetText());
+       continue;
+     }
+ 
+-    const PassType type = cyclesAov->second;
+-    const PassMode mode = PassMode::DENOISED;
++    // Light groups have no denoised version
++    const PassMode mode = lightgroup.empty() ? PassMode::DENOISED : PassMode::NOISY;
+ 
+     Pass *pass = scene->create_node<Pass>();
+     pass->set_type(type);
+     pass->set_mode(mode);
+     pass->set_name(ustring(aovBinding.aovName.GetString()));
++    pass->set_lightgroup(lightgroup);
+   }
+ }
+ 
+diff --git a/src/hydra/session.h b/src/hydra/session.h
+index c359029..0ce4373 100644
+--- a/src/hydra/session.h
++++ b/src/hydra/session.h
+@@ -6,6 +6,8 @@
+ #pragma once
+ 
+ #include "hydra/config.h"
++#include "scene/pass.h"
++#include "util/param.h"
+ #include "util/set.h"
+ #include "util/thread.h"
+ 
+@@ -23,6 +25,12 @@ struct SceneLock {
+   CCL_NS::thread_scoped_lock sceneLock;
+ };
+ 
++/* Find the Cycles pass to render for an AOV. AOVs named "lightgroup:<name>" or
++ * "lightgroup_<name>" are the combined pass of a single light group. An optional "cycles:" prefix is ignored. */
++bool FindCyclesPass(const PXR_NS::TfToken &aovName,
++                    CCL_NS::PassType *type,
++                    CCL_NS::ustring *lightgroup);
++
+ class HdCyclesSession final : public PXR_NS::HdRenderParam {
+  public:
+   HdCyclesSession(CCL_NS::Session *session_, const bool keep_nodes);

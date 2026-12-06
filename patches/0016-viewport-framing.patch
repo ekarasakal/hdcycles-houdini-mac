@@ -1,0 +1,466 @@
+Summary: The image is framed exactly like Karma's in the viewport and in husk renders.
+hydra: framing of the viewport and of husk
+
+The Cycles camera now covers exactly the data window of the render pass framing: its full size is the
+data window's and its view plane the part of the frustum (conformed to the display window with the
+pixel aspect ratio and the window policy) that the data window covers, computed with
+CameraUtilFraming::ApplyToProjectionMatrix like hdEmbree and hdPrman. Before, the camera was
+conformed to the data window only, while the render buffer started at the data window's offset in
+the display window, so a data window that did not start at the origin rendered another part of the
+view, and the display window, pixel aspect ratio and override window policy were ignored. The window
+policy of camera prims comes from the scene delegate. Offsets of the projection (aperture offsets)
+are kept.
+
+husk passes dataWindowNDC, pixelAspectRatio and aspectRatioConformPolicy as render settings and a
+framing of only the data window's size; batch renders turn them into a framing of the full
+resolution. HDCYCLES_DEBUG_CAMERA=1 prints the render settings and camera framing to stderr.
+
+diff --git a/src/hydra/camera.cpp b/src/hydra/camera.cpp
+--- a/src/hydra/camera.cpp
++++ b/src/hydra/camera.cpp
+@@ -14,6 +14,11 @@
+ #include <pxr/imaging/hd/xformSchema.h>
+ #include <pxr/usd/usdGeom/tokens.h>
+ 
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+ extern Transform convert_transform(const GfMatrix4d &matrix);
+@@ -80,8 +85,13 @@ void HdCyclesCamera::Sync(HdSceneDelegate *sceneDelegate,
+   }
+ 
+   if (*dirtyBits & DirtyBits::DirtyWindowPolicy) {
+-    /* The window policy is not part of the camera schema; it lives on the
+-     * legacy data source. Leave the default of `CameraUtilFit`. */
++    /* The window policy is not part of the camera schema; ask the scene delegate, which knows it
++     * for cameras it provides itself. Otherwise keep the default of `CameraUtilFit`. */
++    const VtValue windowPolicy = sceneDelegate->GetCameraParamValue(id,
++                                                                    HdCameraTokens->windowPolicy);
++    if (windowPolicy.IsHolding<CameraUtilConformWindowPolicy>()) {
++      _windowPolicy = windowPolicy.UncheckedGet<CameraUtilConformWindowPolicy>();
++    }
+   }
+ 
+   if (*dirtyBits & DirtyBits::DirtyClipPlanes) {
+@@ -160,7 +170,17 @@ void HdCyclesCamera::Finalize(HdRenderParam *renderParam)
+ 
+ void HdCyclesCamera::ApplyCameraSettings(HdRenderParam *renderParam, Camera *cam) const
+ {
+-  ApplyCameraSettings(renderParam, _data, _windowPolicy, cam);
++  ApplyCameraSettings(renderParam, CameraUtilFraming(), std::nullopt, cam);
++}
++
++void HdCyclesCamera::ApplyCameraSettings(
++    HdRenderParam *renderParam,
++    const CameraUtilFraming &framing,
++    const std::optional<CameraUtilConformWindowPolicy> &overridePolicy,
++    Camera *cam) const
++{
++  ApplyCameraSettings(
++      renderParam, _data, overridePolicy.value_or(_windowPolicy), framing, cam);
+ 
+   const HdCyclesMotion &window = static_cast<const HdCyclesSession *>(renderParam)->motion;
+   array<Transform> motion;
+@@ -173,33 +193,67 @@ void HdCyclesCamera::ApplyCameraSettings(HdRenderParam *renderParam, Camera *cam
+   cam->set_motion(motion);
+ }
+ 
++static bool debug_camera()
++{
++  static const bool debug = getenv("HDCYCLES_DEBUG_CAMERA") != nullptr;
++  return debug;
++}
++
+ void HdCyclesCamera::ApplyCameraSettings(HdRenderParam *renderParam,
+                                          const GfCamera &dataUnconformedWindow,
+                                          CameraUtilConformWindowPolicy windowPolicy,
++                                         const CameraUtilFraming &framingOrInvalid,
+                                          Camera *cam)
+ {
+-  const float width = cam->get_full_width();
+-  const float height = cam->get_full_height();
+-
+-  auto data = dataUnconformedWindow;
+-  CameraUtilConformWindow(&data, windowPolicy, width / height);
+-
+-  if (data.GetProjection() == GfCamera::Orthographic) {
+-    cam->set_camera_type(CAMERA_ORTHOGRAPHIC);
++  /* Without a framing the current size of the Cycles camera is the display and data window. */
++  const CameraUtilFraming framing = framingOrInvalid.IsValid() ?
++                                        framingOrInvalid :
++                                        CameraUtilFraming(GfRect2i(
++                                            GfVec2i(0),
++                                            std::max(1, int(cam->get_full_width())),
++                                            std::max(1, int(cam->get_full_height()))));
++  const GfCamera &data = dataUnconformedWindow;
++  const bool orthographic = data.GetProjection() == GfCamera::Orthographic;
++
++  /* Like hdEmbree and hdPrman: conform the camera to the display window (with the pixel aspect
++   * ratio and the window policy), then keep the part of it that the data window covers. The
++   * resulting projection maps the data window to [-1, 1] in NDC, so the frustum window can be read
++   * back from it. This keeps an offset of the projection (pan, aperture offsets) and a data window
++   * that does not start at the origin or is smaller or larger than the display window. */
++  const GfMatrix4d projection = framing.ApplyToProjectionMatrix(
++      data.GetFrustum().ComputeProjectionMatrix(), windowPolicy);
++  GfRange2d window;
++  if (orthographic) {
++    window = GfRange2d(GfVec2d((-1.0 - projection[3][0]) / projection[0][0],
++                               (-1.0 - projection[3][1]) / projection[1][1]),
++                       GfVec2d((1.0 - projection[3][0]) / projection[0][0],
++                               (1.0 - projection[3][1]) / projection[1][1]));
+   }
+   else {
+-    cam->set_camera_type(CAMERA_PERSPECTIVE);
++    /* Window on the plane at distance 1 */
++    window = GfRange2d(GfVec2d((projection[2][0] - 1.0) / projection[0][0],
++                               (projection[2][1] - 1.0) / projection[1][1]),
++                       GfVec2d((projection[2][0] + 1.0) / projection[0][0],
++                               (projection[2][1] + 1.0) / projection[1][1]));
+   }
+ 
++  const GfRect2i &dataWindow = framing.dataWindow;
++  cam->set_full_width(dataWindow.GetWidth());
++  cam->set_full_height(dataWindow.GetHeight());
++
++  cam->set_camera_type(orthographic ? CAMERA_ORTHOGRAPHIC : CAMERA_PERSPECTIVE);
++
+   const float metersPerUnit = static_cast<HdCyclesSession *>(renderParam)->GetStageMetersPerUnit();
+ 
+-  auto viewplane = data.GetFrustum().GetWindow();
++  GfRange2d viewplane = window;
+   auto focalLength = 1.0f;
+-  if (data.GetProjection() == GfCamera::Perspective) {
+-    viewplane *= 2.0 / viewplane.GetSize()[1];  // Normalize viewplane
++  if (!orthographic) {
++    /* Cycles' screen space is the plane at distance 1 divided by tan(fov / 2) */
++    const double height = window.GetSize()[1];
++    viewplane = GfRange2d(window.GetMin() * (2.0 / height), window.GetMax() * (2.0 / height));
+     focalLength = data.GetFocalLength() * GfCamera::FOCAL_LENGTH_UNIT;
+ 
+-    cam->set_fov(GfDegreesToRadians(data.GetFieldOfView(GfCamera::FOVVertical)));
++    cam->set_fov(float(2.0 * std::atan(0.5 * height)));
+   }
+ 
+   /* Lens properties are in tenths of a scene unit, convert sensor size to meters. */
+@@ -220,18 +274,59 @@ void HdCyclesCamera::ApplyCameraSettings(HdRenderParam *renderParam,
+   }
+ 
+   cam->set_matrix(convert_camera_transform(data.GetTransform()));
++
++  if (debug_camera()) {
++    static std::string last;
++    char line[1024];
++    const GfVec3d position = data.GetTransform().ExtractTranslation();
++    snprintf(line,
++             sizeof(line),
++             "hdCycles camera: display (%g %g)-(%g %g) data (%d %d) %dx%d pixel aspect %g "
++             "policy %d %s aperture %g x %g offset %g %g focal %g position (%g %g %g) "
++             "viewplane (%g %g)-(%g %g) fov %g",
++             framing.displayWindow.GetMin()[0],
++             framing.displayWindow.GetMin()[1],
++             framing.displayWindow.GetMax()[0],
++             framing.displayWindow.GetMax()[1],
++             dataWindow.GetMinX(),
++             dataWindow.GetMinY(),
++             dataWindow.GetWidth(),
++             dataWindow.GetHeight(),
++             framing.pixelAspectRatio,
++             int(windowPolicy),
++             orthographic ? "ortho" : "persp",
++             data.GetHorizontalAperture(),
++             data.GetVerticalAperture(),
++             data.GetHorizontalApertureOffset(),
++             data.GetVerticalApertureOffset(),
++             data.GetFocalLength(),
++             position[0],
++             position[1],
++             position[2],
++             viewplane.GetMin()[0],
++             viewplane.GetMin()[1],
++             viewplane.GetMax()[0],
++             viewplane.GetMax()[1],
++             GfRadiansToDegrees(cam->get_fov()));
++    if (last != line) {
++      last = line;
++      fprintf(stderr, "%s\n", line);
++      fflush(stderr);
++    }
++  }
+ }
+ 
+ void HdCyclesCamera::ApplyCameraSettings(HdRenderParam *renderParam,
+                                          const GfMatrix4d &worldToViewMatrix,
+                                          const GfMatrix4d &projectionMatrix,
+                                          const std::vector<GfVec4d> & /*clipPlanes*/,
++                                         const CameraUtilFraming &framing,
+                                          Camera *cam)
+ {
+   GfCamera data;
+   data.SetFromViewAndProjectionMatrix(worldToViewMatrix, projectionMatrix);
+ 
+-  ApplyCameraSettings(renderParam, data, CameraUtilFit, cam);
++  ApplyCameraSettings(renderParam, data, CameraUtilFit, framing, cam);
+ }
+ 
+ HDCYCLES_NAMESPACE_CLOSE_SCOPE
+diff --git a/src/hydra/camera.h b/src/hydra/camera.h
+--- a/src/hydra/camera.h
++++ b/src/hydra/camera.h
+@@ -8,9 +8,12 @@
+ #include "hydra/config.h"
+ 
+ #include <pxr/base/gf/camera.h>
++#include <pxr/imaging/cameraUtil/framing.h>
+ #include <pxr/imaging/hd/camera.h>
+ #include <pxr/imaging/hd/dataSource.h>
+ 
++#include <optional>
++
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+ class HdCyclesCamera final : public PXR_NS::HdCamera {
+@@ -18,16 +21,28 @@ class HdCyclesCamera final : public PXR_NS::HdCamera {
+   HdCyclesCamera(const PXR_NS::SdfPath &sprimId);
+   ~HdCyclesCamera() override;
+ 
++  /* Uses the full size of the Cycles camera as display and data window. */
+   void ApplyCameraSettings(PXR_NS::HdRenderParam *renderParam, CCL_NS::Camera *cam) const;
+ 
++  /* The Cycles camera renders the framing's data window: its full size becomes the size of the
++   * data window and its view plane the part of the (conformed) frustum the data window covers. */
++  void ApplyCameraSettings(PXR_NS::HdRenderParam *renderParam,
++                           const PXR_NS::CameraUtilFraming &framing,
++                           const std::optional<PXR_NS::CameraUtilConformWindowPolicy> &overridePolicy,
++                           CCL_NS::Camera *cam) const;
++
+   static void ApplyCameraSettings(PXR_NS::HdRenderParam *renderParam,
+                                   const PXR_NS::GfCamera &dataUnconformedWindow,
+                                   PXR_NS::CameraUtilConformWindowPolicy windowPolicy,
++                                  const PXR_NS::CameraUtilFraming &framing,
+                                   CCL_NS::Camera *cam);
++  /* Without a camera prim: the projection matrix already belongs to the framing's display window,
++   * as with HdRenderPassState::SetCameraAndViewport. */
+   static void ApplyCameraSettings(PXR_NS::HdRenderParam *renderParam,
+                                   const PXR_NS::GfMatrix4d &worldToViewMatrix,
+                                   const PXR_NS::GfMatrix4d &projectionMatrix,
+                                   const std::vector<PXR_NS::GfVec4d> &clipPlanes,
++                                  const PXR_NS::CameraUtilFraming &framing,
+                                   CCL_NS::Camera *cam);
+ 
+   PXR_NS::HdDirtyBits GetInitialDirtyBitsMask() const override;
+diff --git a/src/hydra/render_pass.cpp b/src/hydra/render_pass.cpp
+--- a/src/hydra/render_pass.cpp
++++ b/src/hydra/render_pass.cpp
+@@ -24,6 +24,8 @@
+ #include <pxr/imaging/hd/renderPassState.h>
+ #include <pxr/imaging/hd/rprim.h>
+ 
++#include <cmath>
++
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+ HdCyclesRenderPass::HdCyclesRenderPass(HdRenderIndex *index,
+@@ -130,6 +132,49 @@ void HdCyclesRenderPass::ResetConverged()
+   }
+ }
+ 
++/* husk passes the render settings' data window, pixel aspect ratio and conform policy as render
++ * settings, and a framing that is just the size of the data window. Turn them into a framing of
++ * the full resolution, as the viewport would pass it. */
++void HdCyclesRenderPass::ApplyBatchFraming(
++    CameraUtilFraming *framing, std::optional<CameraUtilConformWindowPolicy> *windowPolicy) const
++{
++  const HdCyclesSession::FramingSettings &settings = _renderParam->framingSettings;
++  const GfVec2i res = settings.resolution;
++  if (!settings.batch || res[0] <= 0 || res[1] <= 0 || framing->dataWindow.GetMin() != GfVec2i(0) ||
++      framing->displayWindow != GfRange2f(GfVec2f(0.0f), GfVec2f(framing->dataWindow.GetMax() + GfVec2i(1))))
++  {
++    return;
++  }
++  const GfVec4f ndc = settings.dataWindowNDC;
++  /* NDC y points up, pixel y down */
++  const int x0 = int(std::round(ndc[0] * res[0])), x1 = int(std::round(ndc[2] * res[0]));
++  const int y0 = int(std::round((1.0f - ndc[3]) * res[1])),
++            y1 = int(std::round((1.0f - ndc[1]) * res[1]));
++  if (x1 - x0 != framing->dataWindow.GetWidth() || y1 - y0 != framing->dataWindow.GetHeight()) {
++    return;  // Not the buffer husk made for these settings
++  }
++  *framing = CameraUtilFraming(GfRange2f(GfVec2f(0.0f), GfVec2f(res[0], res[1])),
++                               GfRect2i(GfVec2i(x0, y0), x1 - x0, y1 - y0),
++                               settings.pixelAspectRatio > 0.0f ? settings.pixelAspectRatio : 1.0f);
++
++  const TfToken &policy = settings.conformPolicy;
++  if (policy == "adjustApertureWidth") {
++    *windowPolicy = CameraUtilMatchVertically;
++  }
++  else if (policy == "adjustApertureHeight") {
++    *windowPolicy = CameraUtilMatchHorizontally;
++  }
++  else if (policy == "expandAperture") {
++    *windowPolicy = CameraUtilFit;
++  }
++  else if (policy == "cropAperture") {
++    *windowPolicy = CameraUtilCrop;
++  }
++  else if (policy == "adjustPixelAspectRatio") {
++    *windowPolicy = CameraUtilDontConform;
++  }
++}
++
+ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassState,
+                                   const TfTokenVector & /*renderTags*/)
+ {
+@@ -192,19 +237,23 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
+       framing = CameraUtilFraming(GfRect2i(GfVec2i(0), int(vp[2]), int(vp[3])));
+     }
+ 
+-    scene->camera->set_full_width(framing.dataWindow.GetWidth());
+-    scene->camera->set_full_height(framing.dataWindow.GetHeight());
++    std::optional<CameraUtilConformWindowPolicy> windowPolicy =
++        renderPassState->GetOverrideWindowPolicy();
++    ApplyBatchFraming(&framing, &windowPolicy);
+ 
++    // The Cycles camera covers exactly the data window (see ApplyCameraSettings), so the render
++    // buffer below has no offset and its pixels are the data window's.
+     if (const auto *const camera = static_cast<const HdCyclesCamera *>(
+             renderPassState->GetCamera()))
+     {
+-      camera->ApplyCameraSettings(_renderParam, scene->camera);
++      camera->ApplyCameraSettings(_renderParam, framing, windowPolicy, scene->camera);
+     }
+     else {
+       HdCyclesCamera::ApplyCameraSettings(_renderParam,
+                                           renderPassState->GetWorldToViewMatrix(),
+                                           renderPassState->GetProjectionMatrix(),
+                                           renderPassState->GetClipPlanes(),
++                                          framing,
+                                           scene->camera);
+     }
+ 
+@@ -221,16 +270,17 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
+       // Reset convergence state of all render buffers
+       ResetConverged();
+ 
++      // Pixel (0, 0) of the camera's raster is the top left corner of the data window
+       BufferParams buffer_params;
+-      buffer_params.full_x = static_cast<int>(framing.displayWindow.GetMin()[0]);
+-      buffer_params.full_y = static_cast<int>(framing.displayWindow.GetMin()[1]);
+-      buffer_params.full_width = static_cast<int>(framing.displayWindow.GetSize()[0]);
+-      buffer_params.full_height = static_cast<int>(framing.displayWindow.GetSize()[1]);
+-
+-      buffer_params.window_x = framing.dataWindow.GetMinX() - buffer_params.full_x;
+-      buffer_params.window_y = framing.dataWindow.GetMinY() - buffer_params.full_y;
+-      buffer_params.window_width = framing.dataWindow.GetWidth();
+-      buffer_params.window_height = framing.dataWindow.GetHeight();
++      buffer_params.full_x = 0;
++      buffer_params.full_y = 0;
++      buffer_params.full_width = framing.dataWindow.GetWidth();
++      buffer_params.full_height = framing.dataWindow.GetHeight();
++
++      buffer_params.window_x = 0;
++      buffer_params.window_y = 0;
++      buffer_params.window_width = buffer_params.full_width;
++      buffer_params.window_height = buffer_params.full_height;
+ 
+       buffer_params.width = buffer_params.window_width;
+       buffer_params.height = buffer_params.window_height;
+diff --git a/src/hydra/render_pass.h b/src/hydra/render_pass.h
+--- a/src/hydra/render_pass.h
++++ b/src/hydra/render_pass.h
+@@ -8,8 +8,11 @@
+ #include "hydra/config.h"
+ #include "hydra/session.h"
+ 
++#include <pxr/imaging/cameraUtil/framing.h>
+ #include <pxr/imaging/hd/renderPass.h>
+ 
++#include <optional>
++
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+ class HdCyclesCamera;
+@@ -27,6 +30,8 @@ class HdCyclesRenderPass final : public PXR_NS::HdRenderPass {
+   void ResetConverged();
+ 
+   void SyncMotion();
++  void ApplyBatchFraming(PXR_NS::CameraUtilFraming *framing,
++                         std::optional<PXR_NS::CameraUtilConformWindowPolicy> *windowPolicy) const;
+   void SyncVolumes();
+ 
+   HdCyclesMotion GetMotion(const HdCyclesCamera *camera,
+diff --git a/src/hydra/render_delegate.cpp b/src/hydra/render_delegate.cpp
+--- a/src/hydra/render_delegate.cpp
++++ b/src/hydra/render_delegate.cpp
+@@ -552,6 +552,38 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
+     return;
+   }
+ 
++  if (getenv("HDCYCLES_DEBUG_CAMERA")) {
++    fprintf(stderr, "hdCycles setting: %s = %s\n", key.GetText(), TfStringify(value).c_str());
++  }
++
++  {
++    static const TfToken renderMode("renderMode"), resolution("resolution"),
++        dataWindowNDC("dataWindowNDC"), pixelAspectRatio("pixelAspectRatio"),
++        aspectRatioConformPolicy("aspectRatioConformPolicy");
++    const auto text = [&value]() -> std::string {
++      if (value.IsHolding<TfToken>()) {
++        return value.UncheckedGet<TfToken>().GetString();
++      }
++      return value.IsHolding<std::string>() ? value.UncheckedGet<std::string>() : std::string();
++    };
++    HdCyclesSession::FramingSettings &framing = _renderParam->framingSettings;
++    if (key == renderMode) {
++      framing.batch = text() == "batch";
++    }
++    else if (key == resolution && value.IsHolding<GfVec2i>()) {
++      framing.resolution = value.UncheckedGet<GfVec2i>();
++    }
++    else if (key == dataWindowNDC && value.IsHolding<GfVec4f>()) {
++      framing.dataWindowNDC = value.UncheckedGet<GfVec4f>();
++    }
++    else if (key == pixelAspectRatio) {
++      framing.pixelAspectRatio = VtValue::Cast<float>(value).GetWithDefault(1.0f);
++    }
++    else if (key == aspectRatioConformPolicy) {
++      framing.conformPolicy = TfToken(text());
++    }
++  }
++
+   // Keep settings, so that they can be applied again when the session is recreated
+   if (_canRecreateSession && !_sessionInUse) {
+     _appliedSettings[key] = value;
+diff --git a/src/hydra/session.h b/src/hydra/session.h
+--- a/src/hydra/session.h
++++ b/src/hydra/session.h
+@@ -11,6 +11,8 @@
+ #include "util/set.h"
+ #include "util/thread.h"
+ 
++#include <pxr/base/gf/vec2i.h>
++#include <pxr/base/gf/vec4f.h>
+ #include <pxr/imaging/hd/renderDelegate.h>
+ 
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+@@ -131,6 +133,17 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
+   bool volumeFieldsChanged = false;
+   double fps = 24.0;
+ 
++  /* Framing that husk passes as render settings instead of in the render pass state: the data
++   * window, pixel aspect ratio and conform policy of the UsdRenderSettings prim. Only used for
++   * batch renders; the viewport describes its framing in the render pass state. */
++  struct FramingSettings {
++    bool batch = false;
++    PXR_NS::GfVec2i resolution = PXR_NS::GfVec2i(0);
++    PXR_NS::GfVec4f dataWindowNDC = PXR_NS::GfVec4f(0.0f, 0.0f, 1.0f, 1.0f);
++    float pixelAspectRatio = 1.0f;
++    PXR_NS::TfToken conformPolicy;
++  } framingSettings;
++
+  private:
+   const bool _ownCyclesSession;
+   double _stageMetersPerUnit = 0.01;

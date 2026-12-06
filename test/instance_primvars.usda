@@ -1,0 +1,89 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def Camera "cam"
+    {
+        float focalLength = 35
+        float horizontalAperture = 36
+        float verticalAperture = 24
+        double3 xformOp:translate = (0, 2, 9)
+        double3 xformOp:rotateXYZ = (-12, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+    }
+
+    def Material "mat"
+    {
+        token outputs:surface.connect = </World/mat/surface.outputs:surface>
+        def Shader "surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor.connect = </World/mat/color.outputs:result>
+            float inputs:roughness = 0.5
+            token outputs:surface
+        }
+        def Shader "color"
+        {
+            uniform token info:id = "UsdPrimvarReader_float3"
+            string inputs:varname = "displayColor"
+            float3 inputs:fallback = (1, 0, 1)
+            float3 outputs:result
+        }
+    }
+
+    # Two prototypes, alternating, each instance its own color. Instance 5 is blue in both.
+    def PointInstancer "inst" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        rel material:binding = </World/mat>
+        point3f[] positions = [(-3, 0.5, 0), (-1.5, 0.5, 0), (0, 0.5, 0), (1.5, 0.5, 0), (3, 0.5, 0), (0, 0.5, 2)]
+        int[] protoIndices = [0, 1, 0, 1, 0, 1]
+        rel prototypes = [</World/inst/protos/ball>, </World/inst/protos/box>]
+        color3f[] primvars:displayColor = [(1, 0.1, 0.1), (1, 0.6, 0.1), (0.9, 0.9, 0.1), (0.1, 0.8, 0.2), (0.1, 0.8, 0.9), (0.2, 0.2, 1)] (
+            interpolation = "instance"
+        )
+
+        def Scope "protos"
+        {
+            def Sphere "ball" (
+                prepend apiSchemas = ["MaterialBindingAPI"]
+            )
+            {
+                double radius = 0.5
+                rel material:binding = </World/mat>
+            }
+            def Cube "box" (
+                prepend apiSchemas = ["MaterialBindingAPI"]
+            )
+            {
+                double size = 0.8
+                rel material:binding = </World/mat>
+            }
+        }
+    }
+
+    def Mesh "floor"
+    {
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-8, 0, -8), (-8, 0, 8), (8, 0, 8), (8, 0, -8)]
+    }
+
+    def DistantLight "sun"
+    {
+        float inputs:intensity = 2
+        double3 xformOp:rotateXYZ = (-50, 30, 0)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+
+    def DomeLight "dome"
+    {
+        float inputs:intensity = 0.4
+    }
+}

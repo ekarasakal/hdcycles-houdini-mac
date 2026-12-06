@@ -1,0 +1,131 @@
+#usda 1.0
+(
+    upAxis = "Y"
+)
+# Rough dielectric and metal standard_surface on floors and spheres: Schlick specular and the
+# artistic IOR conductor, as Karma XPU (patch 0031).
+def Xform "World"
+{
+    def Camera "cam"
+    {
+        float focalLength = 30
+        float horizontalAperture = 36
+        float verticalAperture = 18
+        double3 xformOp:translate = (0, 1.2, 6)
+        float3 xformOp:rotateXYZ = (-8, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+    }
+    def DomeLight "dome"
+    {
+        float inputs:intensity = 1
+    }
+    def Material "m0"
+    {
+        token outputs:mtlx:surface.connect = </World/m0/s.outputs:out>
+        def Shader "s"
+        {
+            uniform token info:id = "ND_standard_surface_surfaceshader"
+            float inputs:base = 0
+            color3f inputs:base_color = (0.5, 0.5, 0.5)
+            float inputs:specular_roughness = 0.2
+            token outputs:out
+        }
+    }
+    def Mesh "p0" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        rel material:binding = </World/m0>
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-5.9, 0, 4), (-3.1, 0, 4), (-3.1, 0, -40), (-5.9, 0, -40)]
+        normal3f[] normals = [(0,1,0),(0,1,0),(0,1,0),(0,1,0)] (interpolation = "vertex")
+    }
+    def Sphere "s0" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        rel material:binding = </World/m0>
+        double radius = 0.6
+        double3 xformOp:translate = (-4.5, 3.2, -6)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Material "m1"
+    {
+        token outputs:mtlx:surface.connect = </World/m1/s.outputs:out>
+        def Shader "s"
+        {
+            uniform token info:id = "ND_standard_surface_surfaceshader"
+            float inputs:base = 0
+            color3f inputs:base_color = (0.5, 0.5, 0.5)
+            float inputs:specular_roughness = 0.5
+            token outputs:out
+        }
+    }
+    def Mesh "p1" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        rel material:binding = </World/m1>
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(-2.9, 0, 4), (-0.1, 0, 4), (-0.1, 0, -40), (-2.9, 0, -40)]
+        normal3f[] normals = [(0,1,0),(0,1,0),(0,1,0),(0,1,0)] (interpolation = "vertex")
+    }
+    def Sphere "s1" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        rel material:binding = </World/m1>
+        double radius = 0.6
+        double3 xformOp:translate = (-1.5, 3.2, -6)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Material "m2"
+    {
+        token outputs:mtlx:surface.connect = </World/m2/s.outputs:out>
+        def Shader "s"
+        {
+            uniform token info:id = "ND_standard_surface_surfaceshader"
+            float inputs:base = 0
+            color3f inputs:base_color = (0.5, 0.5, 0.5)
+            float inputs:specular_roughness = 0.8
+            token outputs:out
+        }
+    }
+    def Mesh "p2" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        rel material:binding = </World/m2>
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(0.1, 0, 4), (2.9, 0, 4), (2.9, 0, -40), (0.1, 0, -40)]
+        normal3f[] normals = [(0,1,0),(0,1,0),(0,1,0),(0,1,0)] (interpolation = "vertex")
+    }
+    def Sphere "s2" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        rel material:binding = </World/m2>
+        double radius = 0.6
+        double3 xformOp:translate = (1.5, 3.2, -6)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Material "m3"
+    {
+        token outputs:mtlx:surface.connect = </World/m3/s.outputs:out>
+        def Shader "s"
+        {
+            uniform token info:id = "ND_standard_surface_surfaceshader"
+            float inputs:base = 1
+            float inputs:metalness = 1
+            color3f inputs:base_color = (0.5, 0.5, 0.5)
+            float inputs:specular_roughness = 0.5
+            token outputs:out
+        }
+    }
+    def Mesh "p3" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        rel material:binding = </World/m3>
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0, 1, 2, 3]
+        point3f[] points = [(3.1, 0, 4), (5.9, 0, 4), (5.9, 0, -40), (3.1, 0, -40)]
+        normal3f[] normals = [(0,1,0),(0,1,0),(0,1,0),(0,1,0)] (interpolation = "vertex")
+    }
+    def Sphere "s3" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        rel material:binding = </World/m3>
+        double radius = 0.6
+        double3 xformOp:translate = (4.5, 3.2, -6)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+}

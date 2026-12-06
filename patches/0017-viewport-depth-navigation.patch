@@ -1,0 +1,153 @@
+Summary: Faster first image after each viewport change (starts at low resolution).
+hydra: viewport depth and navigation
+
+Houdini's viewport reads the depth AOV to choose the pivot of pan, tumble and dolly. Hydra's depth is
+NDC depth in [0, 1] with 1 for the background, while Cycles' depth pass is the camera space distance
+(0 for the background), so the viewport took points to be next to the camera and panned in tiny
+steps. Interactive renders now convert depth to NDC depth with the render pass projection
+(UsdRenderers.json declares "depthstyle": "opengl"); husk still writes the distance. The session
+starts at a lower resolution after each reset, as Blender's viewport does.
+
+diff --git a/src/hydra/output_driver.cpp b/src/hydra/output_driver.cpp
+--- a/src/hydra/output_driver.cpp
++++ b/src/hydra/output_driver.cpp
+@@ -8,6 +8,8 @@
+ #include "hydra/render_buffer.h"
+ #include "hydra/session.h"
+ 
++#include <algorithm>
++
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+ HdCyclesOutputDriver::HdCyclesOutputDriver(HdCyclesSession *renderParam)
+@@ -27,6 +29,27 @@ void HdCyclesOutputDriver::write_render_tile(const Tile &tile)
+   }
+ }
+ 
++/* Camera space distance to Hydra's depth: NDC z mapped to [0, 1], 1 where nothing was hit. */
++void HdCyclesOutputDriver::DepthToNdc(float *depth, const size_t count) const
++{
++  GfMatrix4d p;
++  if (!_renderParam->GetDepthProjection(&p)) {
++    return;
++  }
++  const bool perspective = p[2][3] != 0.0;
++  for (size_t i = 0; i < count; ++i) {
++    const double d = depth[i];
++    if (!(d > 0.0) || d >= 1e9) {
++      depth[i] = 1.0f;
++      continue;
++    }
++    /* The point is at z = -d in view space */
++    const double z = -d * p[2][2] + p[3][2];
++    const double w = perspective ? -d * p[2][3] + p[3][3] : 1.0;
++    depth[i] = float(std::clamp(0.5 * (z / w) + 0.5, 0.0, 1.0));
++  }
++}
++
+ bool HdCyclesOutputDriver::update_render_tile(const Tile &tile)
+ {
+   std::vector<float> pixels;
+@@ -96,11 +119,17 @@ bool HdCyclesOutputDriver::update_render_tile(const Tile &tile)
+       {
+         float *const data = static_cast<float *>(renderBuffer->Map());
+         TF_VERIFY(tile.get_pass_pixels(aovBinding.aovName.GetString(), channels, data));
++        if (aovBinding.aovName == HdAovTokens->depth && channels == 1) {
++          DepthToNdc(data, size_t(tile.size.x) * tile.size.y);
++        }
+         renderBuffer->Unmap();
+       }
+       else {
+         pixels.resize(channels * tile.size.x * tile.size.y);
+         if (tile.get_pass_pixels(aovBinding.aovName.GetString(), channels, pixels.data())) {
++          if (aovBinding.aovName == HdAovTokens->depth && channels == 1) {
++            DepthToNdc(pixels.data(), pixels.size());
++          }
+           const bool isId = aovBinding.aovName == HdAovTokens->primId ||
+                             aovBinding.aovName == HdAovTokens->elementId ||
+                             aovBinding.aovName == HdAovTokens->instanceId;
+diff --git a/src/hydra/output_driver.h b/src/hydra/output_driver.h
+--- a/src/hydra/output_driver.h
++++ b/src/hydra/output_driver.h
+@@ -17,6 +17,7 @@ class HdCyclesOutputDriver final : public CCL_NS::OutputDriver {
+  private:
+   void write_render_tile(const Tile &tile) override;
+   bool update_render_tile(const Tile &tile) override;
++  void DepthToNdc(float *depth, size_t count) const;
+ 
+   HdCyclesSession *const _renderParam;
+ };
+diff --git a/src/hydra/session.h b/src/hydra/session.h
+--- a/src/hydra/session.h
++++ b/src/hydra/session.h
+@@ -11,10 +11,13 @@
+ #include "util/set.h"
+ #include "util/thread.h"
+ 
++#include <pxr/base/gf/matrix4d.h>
+ #include <pxr/base/gf/vec2i.h>
+ #include <pxr/base/gf/vec4f.h>
+ #include <pxr/imaging/hd/renderDelegate.h>
+ 
++#include <mutex>
++
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+ struct SceneLock {
+@@ -144,9 +147,28 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
+     PXR_NS::TfToken conformPolicy;
+   } framingSettings;
+ 
++  /* Hydra's depth AOV is NDC depth in [0, 1] (1 for the background); the viewport uses it to pick
++   * the pan, tumble and dolly pivot and to draw guides over the render. Cycles' depth pass is the
++   * camera space distance, which husk writes as it is. */
++  void SetDepthProjection(const PXR_NS::GfMatrix4d &projection, const bool toNdc)
++  {
++    std::lock_guard<std::mutex> lock(_depthMutex);
++    _depthProjection = projection;
++    _depthToNdc = toNdc;
++  }
++  bool GetDepthProjection(PXR_NS::GfMatrix4d *projection) const
++  {
++    std::lock_guard<std::mutex> lock(_depthMutex);
++    *projection = _depthProjection;
++    return _depthToNdc;
++  }
++
+  private:
+   const bool _ownCyclesSession;
+   double _stageMetersPerUnit = 0.01;
++  mutable std::mutex _depthMutex;
++  PXR_NS::GfMatrix4d _depthProjection = PXR_NS::GfMatrix4d(1.0);
++  bool _depthToNdc = false;
+   PXR_NS::TfToken _stageUpAxis = PXR_NS::TfToken("Y");
+   PXR_NS::HdRenderPassAovBindingVector _aovBindings;
+   PXR_NS::HdRenderPassAovBinding _displayAovBinding;
+diff --git a/src/hydra/render_pass.cpp b/src/hydra/render_pass.cpp
+--- a/src/hydra/render_pass.cpp
++++ b/src/hydra/render_pass.cpp
+@@ -257,6 +257,9 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
+                                           scene->camera);
+     }
+ 
++    _renderParam->SetDepthProjection(renderPassState->GetProjectionMatrix(),
++                                     !_renderParam->framingSettings.batch);
++
+     // There is no animated field of view, the motion pass would otherwise use the default values
+     scene->camera->set_fov_pre(scene->camera->get_fov());
+     scene->camera->set_fov_post(scene->camera->get_fov());
+diff --git a/src/hydra/render_delegate.cpp b/src/hydra/render_delegate.cpp
+--- a/src/hydra/render_delegate.cpp
++++ b/src/hydra/render_delegate.cpp
+@@ -110,7 +110,10 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
+   SessionParams params;
+   params.threads = 0;
+   params.background = false;
+-  params.use_resolution_divider = false;
++  // Start at a lower resolution after each reset, as Blender's viewport does, so that tumbling and
++  // panning show a coarse image at once instead of waiting for a full resolution sample. Batch
++  // renders only keep the final full resolution result.
++  params.use_resolution_divider = true;
+ 
+   HdRenderSettingsMap::const_iterator it;
+ 

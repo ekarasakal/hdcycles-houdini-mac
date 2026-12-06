@@ -1,0 +1,41 @@
+Summary: Thick curves render as round tubes with round ends, as in Karma; hair and fur stay fast flat ribbons.
+Render cubic curves as round tubes, as Karma does.
+
+Cubic curves were always Cycles' ribbons (flat strips facing the camera), so thick curves seen up
+close looked flat and had square ends where Karma shows tubes. Each curves object now gets
+Cycles' thick (round) curve shape when it has up to 20,000 curves; objects with more are hair or
+fur, where tubes cost about 15% more render time (measured with 150,000 hairs on an M3 Ultra)
+and ribbons look the same. A constant primvar cycles:curve_shape ("thick" or "ribbon") overrides
+this for one object. Against Karma XPU the largest 20 px cell difference on a test of thick
+bspline curves drops from 0.13 to 0.04.
+diff --git a/src/hydra/curves.cpp b/src/hydra/curves.cpp
+--- a/src/hydra/curves.cpp
++++ b/src/hydra/curves.cpp
+@@ -298,7 +298,26 @@
+     else if (linear) {
+       samples = {0.0f};
+     }
+-    _geom->curve_shape = linear ? CURVE_THICK_LINEAR : CURVE_RIBBON;
++    /* Cubic curves are round tubes, as in Karma, up to kMaxThickCurves curves. Beyond that the
++     * object is hair or fur, where tubes cost more (about 15% for 150,000 hairs) and flat
++     * ribbons facing the camera look the same. The constant primvar cycles:curve_shape
++     * ("thick" or "ribbon") chooses for one object. */
++    constexpr size_t kMaxThickCurves = 20000;
++    bool thick = curveVertexCounts.size() <= kMaxThickCurves;
++    {
++      const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
++      const VtValue shape = ReadPrimvar(primvars, TfToken("cycles:curve_shape"));
++      const std::string name = shape.IsHolding<TfToken>()     ? shape.UncheckedGet<TfToken>().GetString() :
++                               shape.IsHolding<std::string>() ? shape.UncheckedGet<std::string>() :
++                                                                std::string();
++      if (name == "thick") {
++        thick = true;
++      }
++      else if (name == "ribbon") {
++        thick = false;
++      }
++    }
++    _geom->curve_shape = linear ? CURVE_THICK_LINEAR : thick ? CURVE_THICK : CURVE_RIBBON;
+     const int step = bezier ? 3 : 1;
+ 
+     std::vector<std::pair<int, float>> key;

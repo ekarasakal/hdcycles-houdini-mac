@@ -1,0 +1,650 @@
+Summary: Adds Cryptomatte AOVs (object, material and asset).
+hydra: cryptomatte
+
+AOVs CryptoObject, CryptoMaterial and CryptoAsset. The render buffer gives the rank planes and the
+manifest to husk through the extra AOV resource of Houdini. Objects and shaders get the path of their
+prim as name. cycles:film:cryptomatte_levels sets the number of ids. Ranks are sorted on output, as
+Cycles only sorts those of the first type.
+
+diff --git a/src/hydra/CMakeLists.txt b/src/hydra/CMakeLists.txt
+index 82372ddac..344c16c4e 100644
+--- a/src/hydra/CMakeLists.txt
++++ b/src/hydra/CMakeLists.txt
+@@ -23,6 +23,7 @@ cycles_external_libraries_append(LIB)
+ 
+ set(SRC_HD_CYCLES_HEADERS
+   camera.h
++  cryptomatte.h
+   config.h
+   curves.h
+   field.h
+@@ -49,6 +50,7 @@ set(SRC_HD_CYCLES_HEADERS
+ set(SRC_HD_CYCLES
+   curves.cpp
+   camera.cpp
++  cryptomatte.cpp
+   field.cpp
+   file_reader.cpp
+   geometry.cpp
+diff --git a/src/hydra/cryptomatte.cpp b/src/hydra/cryptomatte.cpp
+new file mode 100644
+index 000000000..7e1090802
+--- /dev/null
++++ b/src/hydra/cryptomatte.cpp
+@@ -0,0 +1,153 @@
++/* SPDX-FileCopyrightText: 2025 Blender Foundation
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++#include "hydra/cryptomatte.h"
++#include "scene/geometry.h"
++#include "scene/object.h"
++#include "scene/shader.h"
++#include "util/murmurhash.h"
++#include "util/string.h"
++
++#include <algorithm>
++#include <cmath>
++
++HDCYCLES_NAMESPACE_OPEN_SCOPE
++
++namespace {
++
++std::string LayerName(const TfToken &aovName)
++{
++  static const std::string prefix = "cycles:";
++  const std::string &name = aovName.GetString();
++  return (name.rfind(prefix, 0) == 0) ? name.substr(prefix.size()) : name;
++}
++
++uint32_t Hash(const std::string &name)
++{
++  return util_murmur_hash3(name.c_str(), int(name.size()), 0);
++}
++
++void AddToManifest(std::map<std::string, uint32_t> &manifest, const ustring &name)
++{
++  if (!name.empty()) {
++    manifest.emplace(name.string(), Hash(name.string()));
++  }
++}
++
++std::string JsonString(const std::string &text)
++{
++  std::string result = "\"";
++  for (const char c : text) {
++    if (c == '"' || c == '\\') {
++      result += '\\';
++      result += c;
++    }
++    else if (uint8_t(c) < 0x20) {
++      result += string_printf("\\u%04x", int(c));
++    }
++    else {
++      result += c;
++    }
++  }
++  return result + "\"";
++}
++
++}  // namespace
++
++CryptomatteType FindCryptomatte(const TfToken &aovName)
++{
++  const std::string name = LayerName(aovName);
++  if (name == "CryptoObject") {
++    return CRYPT_OBJECT;
++  }
++  if (name == "CryptoMaterial") {
++    return CRYPT_MATERIAL;
++  }
++  if (name == "CryptoAsset") {
++    return CRYPT_ASSET;
++  }
++  return CRYPT_NONE;
++}
++
++std::string CryptomattePassName(const TfToken &aovName, const int index)
++{
++  return LayerName(aovName) + string_printf("%02d", index);
++}
++
++std::map<std::string, std::string> CryptomatteMetadata(const Scene *scene, const TfToken &aovName)
++{
++  const CryptomatteType type = FindCryptomatte(aovName);
++
++  std::map<std::string, uint32_t> names;
++  for (const Object *object : scene->objects) {
++    const Geometry *geom = object->get_geometry();
++    if (!geom || geom->is_light()) {
++      continue;
++    }
++    if (type == CRYPT_OBJECT) {
++      AddToManifest(names, object->name);
++    }
++    else if (type == CRYPT_ASSET) {
++      AddToManifest(names, object->get_asset_name());
++    }
++    else {
++      for (const Node *shader : object->get_geometry()->get_used_shaders()) {
++        AddToManifest(names, shader->name);
++      }
++    }
++  }
++
++  std::string manifest;
++  for (const auto &name : names) {
++    manifest += (manifest.empty() ? "{" : ",") + JsonString(name.first) +
++                string_printf(":\"%08x\"", name.second);
++  }
++  manifest += manifest.empty() ? "{}" : "}";
++
++  const std::string layer = LayerName(aovName);
++  const std::string key = "cryptomatte/" + string_printf("%08x", Hash(layer)).substr(0, 7) + "/";
++  return {{key + "name", layer},
++          {key + "hash", "MurmurHash3_32"},
++          {key + "conversion", "uint32_to_float32"},
++          {key + "manifest", manifest}};
++}
++
++void CryptomatteSort(std::vector<std::vector<float>> &planes)
++{
++  const size_t num_pixels = planes.empty() ? 0 : planes[0].size() / 4;
++  std::vector<std::pair<float, float>> slots(planes.size() * 2);
++  for (size_t i = 0; i < num_pixels; ++i) {
++    for (size_t k = 0; k < slots.size(); ++k) {
++      const float *slot = &planes[k / 2][i * 4 + (k % 2) * 2];
++      slots[k] = {slot[0], slot[1]};
++    }
++    std::stable_sort(slots.begin(), slots.end(), [](const auto &a, const auto &b) {
++      return a.second > b.second;
++    });
++    for (size_t k = 0; k < slots.size(); ++k) {
++      float *slot = &planes[k / 2][i * 4 + (k % 2) * 2];
++      slot[0] = slots[k].first;
++      slot[1] = slots[k].second;
++    }
++  }
++}
++
++void CryptomattePreview(const float *ranks, const size_t num_pixels, float *preview, int channels)
++{
++  for (size_t i = 0; i < num_pixels; ++i) {
++    uint32_t bits;
++    memcpy(&bits, &ranks[i * 4], sizeof(bits));
++    /* Scramble, names that hash close to each other should not look the same */
++    bits *= 2654435761u;
++    const float color[4] = {(bits & 0xff) / 255.0f,
++                            ((bits >> 8) & 0xff) / 255.0f,
++                            ((bits >> 16) & 0xff) / 255.0f,
++                            1.0f};
++    for (int c = 0; c < channels; ++c) {
++      preview[i * channels + c] = color[std::min(c, 3)] * ranks[i * 4 + 1];
++    }
++  }
++}
++
++HDCYCLES_NAMESPACE_CLOSE_SCOPE
+diff --git a/src/hydra/cryptomatte.h b/src/hydra/cryptomatte.h
+new file mode 100644
+index 000000000..74370272c
+--- /dev/null
++++ b/src/hydra/cryptomatte.h
+@@ -0,0 +1,48 @@
++/* SPDX-FileCopyrightText: 2025 Blender Foundation
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include "hydra/config.h"
++#include "scene/film.h"
++#include "scene/scene.h"
++
++#include <pxr/base/tf/token.h>
++
++#include <functional>
++#include <map>
++#include <memory>
++#include <string>
++#include <vector>
++
++HDCYCLES_NAMESPACE_OPEN_SCOPE
++
++/* Type of a cryptomatte AOV: "CryptoObject", "CryptoMaterial" or "CryptoAsset". CRYPT_NONE if it is
++ * another AOV. */
++CCL_NS::CryptomatteType FindCryptomatte(const PXR_NS::TfToken &aovName);
++
++/* Name of one of the passes of a cryptomatte AOV, such as "CryptoObject00". */
++std::string CryptomattePassName(const PXR_NS::TfToken &aovName, const int index);
++
++/* Metadata of the image file, with the manifest of all names in the scene. */
++std::map<std::string, std::string> CryptomatteMetadata(const CCL_NS::Scene *scene,
++                                                       const PXR_NS::TfToken &aovName);
++
++/* Sort the ids of each pixel by coverage, over all planes. Cycles sorts those of the first type only. */
++void CryptomatteSort(std::vector<std::vector<float>> &planes);
++
++/* Preview color of the ids and coverage of a pixel. */
++void CryptomattePreview(const float *ranks, const size_t num_pixels, float *preview, int channels);
++
++/* Extra planes of a render buffer for husk, with the same layout as UT_HUSDExtraAOVResource of
++ * Houdini. */
++struct HuskExtraAovs {
++  std::function<void *(int)> map;
++  std::function<void(int)> unmap;
++  std::vector<std::string> names;
++  std::vector<int> formats;
++  std::map<std::string, std::string> metadata;
++};
++
++HDCYCLES_NAMESPACE_CLOSE_SCOPE
+diff --git a/src/hydra/geometry.inl b/src/hydra/geometry.inl
+index 7f7007ba1..9529862fa 100644
+--- a/src/hydra/geometry.inl
++++ b/src/hydra/geometry.inl
+@@ -16,6 +16,7 @@
+ 
+ #include <pxr/imaging/hd/materialBindingSchema.h>
+ #include <pxr/imaging/hd/materialBindingsSchema.h>
++#include <pxr/imaging/hd/primOriginSchema.h>
+ #include <pxr/imaging/hd/sceneDelegate.h>
+ #include <pxr/imaging/hd/tokens.h>
+ #include <pxr/imaging/hd/xformSchema.h>
+@@ -187,12 +188,27 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
+     }
+   }
+ 
++  // Cryptomatte name, where the prim is in the scene also when it is instanced
++  SdfPath originPath = HdPrimOriginSchema::GetFromParent(primDs).GetOriginPath(
++      HdPrimOriginSchemaTokens->scenePath);
++  if (originPath.IsEmpty()) {
++    originPath = id;
++  }
++  const ustring objectName(originPath.GetString());
++
+   if (*dirtyBits & (HdChangeTracker::DirtyVisibility | HdChangeTracker::DirtyPrimvar |
+                     HdChangeTracker::DirtyTransform | HdChangeTracker::DirtyInstancer |
+                     HdChangeTracker::DirtyInstanceIndex))
+   {
+-    const HdCyclesObjectProperties properties(HdPrimvarsSchema::GetFromParent(primDs));
++    HdCyclesObjectProperties properties(HdPrimvarsSchema::GetFromParent(primDs));
++    if (properties.asset_name.empty()) {
++      properties.asset_name = ustring(originPath.GetParentPath().GetString());
++    }
+     for (Object *instance : _instances) {
++      if (instance->name != objectName) {
++        instance->name = objectName;
++        instance->tag_asset_name_modified();  // Cryptomatte hashes are updated together
++      }
+       properties.Apply(instance, Base::IsVisible());
+     }
+   }
+diff --git a/src/hydra/material.cpp b/src/hydra/material.cpp
+index 8b7a05cdb..d3ad09c9c 100644
+--- a/src/hydra/material.cpp
++++ b/src/hydra/material.cpp
+@@ -371,6 +371,7 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
+ 
+       if (!_shader) {
+         _shader = lock.scene->create_node<Shader>();
++        _shader->name = GetId().GetString();
+       }
+ 
+       if (hasDisplacement) {
+diff --git a/src/hydra/output_driver.cpp b/src/hydra/output_driver.cpp
+index 2fe9f8150..5c1343175 100644
+--- a/src/hydra/output_driver.cpp
++++ b/src/hydra/output_driver.cpp
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: Apache-2.0 */
+ 
+ #include "hydra/output_driver.h"
++#include "hydra/cryptomatte.h"
+ #include "hydra/render_buffer.h"
+ #include "hydra/session.h"
+ 
+@@ -63,6 +64,31 @@ bool HdCyclesOutputDriver::update_render_tile(const Tile &tile)
+           channels = 1;
+         }
+       }
++      if (type == PASS_CRYPTOMATTE) {
++        const GfVec2i offset(tile.offset.x, tile.offset.y);
++        const GfVec2i size(tile.size.x, tile.size.y);
++        std::vector<std::vector<float>> planes(renderBuffer->GetCryptomatteDepth());
++        bool complete = !planes.empty();
++        for (size_t i = 0; i < planes.size() && complete; ++i) {
++          planes[i].resize(size_t(size[0]) * size[1] * 4);
++          complete = tile.get_pass_pixels(
++              CryptomattePassName(aovBinding.aovName, int(i)), 4, planes[i].data());
++        }
++        if (complete) {
++          CryptomatteSort(planes);
++          for (size_t i = 0; i < planes.size(); ++i) {
++            renderBuffer->WriteCryptomatte(int(i), planes[i].data(), offset, size);
++          }
++          // The buffer itself has a preview
++          pixels.resize(bufferChannels * size[0] * size[1]);
++          CryptomattePreview(
++              planes[0].data(), size_t(size[0]) * size[1], pixels.data(), int(bufferChannels));
++          renderBuffer->Map();
++          renderBuffer->WritePixels(pixels.data(), offset, size, int(bufferChannels));
++          renderBuffer->Unmap();
++        }
++        continue;
++      }
+       // Avoid extra copy by mapping render buffer directly when dimensions/format match the tile
+       if (channels == bufferChannels && tile.offset.x == 0 && tile.offset.y == 0 && tile.size.x == renderBuffer->GetWidth() &&
+           tile.size.y == renderBuffer->GetHeight() &&
+diff --git a/src/hydra/render_buffer.cpp b/src/hydra/render_buffer.cpp
+index afabf57f8..d7eae9b42 100644
+--- a/src/hydra/render_buffer.cpp
++++ b/src/hydra/render_buffer.cpp
+@@ -4,11 +4,13 @@
+  * SPDX-License-Identifier: Apache-2.0 */
+ 
+ #include "hydra/render_buffer.h"
++#include "hydra/cryptomatte.h"
+ #include "hydra/session.h"
+ #include "util/half.h"
+ 
+ #include <pxr/base/gf/vec3i.h>
+ #include <pxr/base/gf/vec4f.h>
++#include <pxr/imaging/hd/aov.h>
+ 
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+@@ -114,6 +116,31 @@ VtValue HdCyclesRenderBuffer::GetResource(bool multiSampled) const
+ {
+   TF_UNUSED(multiSampled);
+ 
++  {
++    const std::lock_guard<std::mutex> lock(_cryptomatteMutex);
++    if (!_cryptomatte.empty()) {
++      auto extra = std::make_shared<HuskExtraAovs>();
++      extra->map = [this](const int plane) -> void * {
++        const std::lock_guard<std::mutex> lock(_cryptomatteMutex);
++        if (plane < 0 || plane >= int(_cryptomatte.size())) {
++          return nullptr;
++        }
++        _cryptomatte[plane].resize(size_t(_width) * _height * 4);
++        return _cryptomatte[plane].data();
++      };
++      extra->unmap = [](int) {};
++      for (size_t i = 0; i < _cryptomatte.size(); ++i) {
++        extra->names.push_back(CryptomattePassName(_cryptomatteName, int(i)));
++        extra->formats.push_back(HdFormatFloat32Vec4);
++      }
++      extra->metadata = _cryptomatteMetadata;
++
++      HdAovSettingsMap settings;
++      settings[TfToken("extra_aov_resource")] = VtValue(std::static_pointer_cast<void>(extra));
++      return VtValue(settings);
++    }
++  }
++
+   _resourceUsed = true;
+ 
+   return _resource;
+@@ -124,6 +151,44 @@ void HdCyclesRenderBuffer::SetResource(const VtValue &resource)
+   _resource = resource;
+ }
+ 
++void HdCyclesRenderBuffer::SetCryptomatte(const TfToken &aovName,
++                                          const int depth,
++                                          std::map<std::string, std::string> metadata)
++{
++  const std::lock_guard<std::mutex> lock(_cryptomatteMutex);
++  _cryptomatteName = aovName;
++  _cryptomatte.resize(depth);
++  _cryptomatteMetadata = std::move(metadata);
++}
++
++int HdCyclesRenderBuffer::GetCryptomatteDepth() const
++{
++  const std::lock_guard<std::mutex> lock(_cryptomatteMutex);
++  return int(_cryptomatte.size());
++}
++
++void HdCyclesRenderBuffer::WriteCryptomatte(const int plane,
++                                            const float *pixels,
++                                            const GfVec2i &offset,
++                                            const GfVec2i &dims)
++{
++  const std::lock_guard<std::mutex> lock(_cryptomatteMutex);
++  if (plane >= int(_cryptomatte.size())) {
++    return;
++  }
++  std::vector<float> &data = _cryptomatte[plane];
++  data.resize(size_t(_width) * _height * 4);
++  const int width = std::min(dims[0], int(_width) - offset[0]);
++  if (width <= 0) {
++    return;
++  }
++  for (int y = 0; y < dims[1] && y + offset[1] < int(_height); ++y) {
++    memcpy(data.data() + (size_t(y + offset[1]) * _width + offset[0]) * 4,
++           pixels + size_t(y) * dims[0] * 4,
++           size_t(width) * 4 * sizeof(float));
++  }
++}
++
+ namespace {
+ 
+ struct SimpleConversion {
+diff --git a/src/hydra/render_buffer.h b/src/hydra/render_buffer.h
+index 3efb57cd4..e1c9ddf37 100644
+--- a/src/hydra/render_buffer.h
++++ b/src/hydra/render_buffer.h
+@@ -7,8 +7,13 @@
+ 
+ #include "hydra/config.h"
+ 
++#include <pxr/base/tf/token.h>
+ #include <pxr/imaging/hd/renderBuffer.h>
+ 
++#include <map>
++#include <mutex>
++#include <string>
++
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+ class HdCyclesRenderBuffer final : public PXR_NS::HdRenderBuffer {
+@@ -71,6 +76,20 @@ class HdCyclesRenderBuffer final : public PXR_NS::HdRenderBuffer {
+                    const int channels,
+                    bool isId = false);
+ 
++  /* Make this a cryptomatte buffer with a plane per pass, which husk reads through GetResource() */
++  void SetCryptomatte(const PXR_NS::TfToken &aovName,
++                      const int depth,
++                      std::map<std::string, std::string> metadata);
++
++  /* Number of cryptomatte planes, 0 for any other buffer */
++  int GetCryptomatteDepth() const;
++
++  /* Write pixels of four channels to a cryptomatte plane */
++  void WriteCryptomatte(const int plane,
++                        const float *pixels,
++                        const PXR_NS::GfVec2i &offset,
++                        const PXR_NS::GfVec2i &dims);
++
+  private:
+   void _Deallocate() override;
+ 
+@@ -83,6 +102,11 @@ class HdCyclesRenderBuffer final : public PXR_NS::HdRenderBuffer {
+   PXR_NS::VtValue _resource;
+   mutable std::atomic_bool _resourceUsed = false;
+ 
++  mutable std::mutex _cryptomatteMutex;
++  PXR_NS::TfToken _cryptomatteName;
++  mutable std::vector<std::vector<float>> _cryptomatte;
++  std::map<std::string, std::string> _cryptomatteMetadata;
++
+   std::atomic_int _mapped = 0;
+   std::atomic_bool _converged = false;
+ };
+diff --git a/src/hydra/render_delegate.cpp b/src/hydra/render_delegate.cpp
+index 03e13b977..4454d0941 100644
+--- a/src/hydra/render_delegate.cpp
++++ b/src/hydra/render_delegate.cpp
+@@ -490,6 +490,9 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
+   descriptors.push_back({"Transparent Background",
+                          HdCyclesRenderSettingsTokens->filmTransparent,
+                          VtValue(false)});
++  descriptors.push_back({"Cryptomatte Levels",
++                         HdCyclesRenderSettingsTokens->cryptomatteLevels,
++                         VtValue(6)});
+   descriptors.push_back({"Transparent Glass",
+                          HdCyclesRenderSettingsTokens->filmTransparentGlass,
+                          VtValue(false)});
+@@ -600,6 +603,14 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
+     scene->light_manager->tag_update(scene, LightManager::LIGHT_MODIFIED);
+     ++_settingsVersion;
+   }
++  else if (key == HdCyclesRenderSettingsTokens->cryptomatteLevels) {
++    const int levels = VtValue::Cast<int>(value).GetWithDefault(6);
++    _renderParam->cryptomatteDepth = (std::clamp(levels, 2, 16) + 1) / 2;
++    // The passes are made again along with the AOVs
++    const SceneLock lock(_renderParam.get());
++    _renderParam->SyncAovBindings(_renderParam->GetAovBindings());
++    ++_settingsVersion;
++  }
+   else if (key == HdCyclesRenderSettingsTokens->filmTransparentGlass) {
+     scene->background->set_transparent_glass(VtValue::Cast<bool>(value).GetWithDefault(false));
+     scene->background->tag_update(scene);
+@@ -662,6 +673,9 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
+   if (key == HdCyclesRenderSettingsTokens->filmTransparent) {
+     return VtValue(_renderParam->filmTransparent);
+   }
++  if (key == HdCyclesRenderSettingsTokens->cryptomatteLevels) {
++    return VtValue(_renderParam->cryptomatteDepth * 2);
++  }
+   if (key == HdCyclesRenderSettingsTokens->filmTransparentGlass) {
+     return VtValue(scene->background->get_transparent_glass());
+   }
+diff --git a/src/hydra/render_delegate.h b/src/hydra/render_delegate.h
+index 355cf3217..376b63d1b 100644
+--- a/src/hydra/render_delegate.h
++++ b/src/hydra/render_delegate.h
+@@ -26,6 +26,7 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
+     ((motionSteps, "cycles:motion_steps")) \
+     ((deformationBlur, "cycles:deformation_blur")) \
+     ((filmTransparent, "cycles:film:transparent")) \
++    ((cryptomatteLevels, "cycles:film:cryptomatte_levels")) \
+     ((filmTransparentGlass, "cycles:film:transparent_glass")) \
+     ((filmTransparentRoughness, "cycles:film:transparent_roughness_threshold")) \
+     ((houdiniFps, "houdini:fps"))
+diff --git a/src/hydra/render_pass.cpp b/src/hydra/render_pass.cpp
+index d8da7c272..b567a7861 100644
+--- a/src/hydra/render_pass.cpp
++++ b/src/hydra/render_pass.cpp
+@@ -216,6 +216,8 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
+     if (scene->need_reset() || settingsVersion != _lastSettingsVersion) {
+       _lastSettingsVersion = settingsVersion;
+ 
++      _renderParam->UpdateCryptomatteManifests();
++
+       // Reset convergence state of all render buffers
+       ResetConverged();
+ 
+diff --git a/src/hydra/session.cpp b/src/hydra/session.cpp
+index 53b55b76b..a7e673401 100644
+--- a/src/hydra/session.cpp
++++ b/src/hydra/session.cpp
+@@ -4,6 +4,8 @@
+  * SPDX-License-Identifier: Apache-2.0 */
+ 
+ #include "hydra/session.h"
++#include "hydra/cryptomatte.h"
++#include "hydra/render_buffer.h"
+ #include "scene/object.h"
+ #include "scene/shader.h"
+ // Have to include shader.h before background.h so that 'set_shader' uses the correct 'set'
+@@ -80,6 +82,12 @@ bool FindCyclesPass(const TfToken &aovName, PassType *type, ustring *lightgroup)
+     return true;
+   }
+ 
++  if (FindCryptomatte(TfToken(name)) != CRYPT_NONE) {
++    *type = PASS_CRYPTOMATTE;
++    *lightgroup = ustring();
++    return true;
++  }
++
+   const auto it = kAovToPass.find(TfToken(name));
+   if (it == kAovToPass.end()) {
+     return false;
+@@ -279,6 +287,9 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
+       TF_WARN("Unknown pass %s", aovBinding.aovName.GetText());
+       continue;
+     }
++    if (type == PASS_CRYPTOMATTE) {
++      continue;  // Added below
++    }
+ 
+     // Light groups have no denoised version
+     const PassMode mode = lightgroup.empty() ? PassMode::DENOISED : PassMode::NOISY;
+@@ -291,10 +302,41 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
+     shadow_catcher |= (type == PASS_SHADOW_CATCHER);
+   }
+ 
++  // The kernel writes objects, materials and assets in this order
++  int cryptomatte_passes = CRYPT_NONE;
++  for (const CryptomatteType crypto : {CRYPT_OBJECT, CRYPT_MATERIAL, CRYPT_ASSET}) {
++    for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
++      if (FindCryptomatte(aovBinding.aovName) != crypto || (cryptomatte_passes & crypto)) {
++        continue;
++      }
++      cryptomatte_passes |= crypto;
++      for (int i = 0; i < cryptomatteDepth; ++i) {
++        Pass *pass = scene->create_node<Pass>();
++        pass->set_type(PASS_CRYPTOMATTE);
++        pass->set_mode(PassMode::NOISY);
++        pass->set_name(ustring(CryptomattePassName(aovBinding.aovName, i)));
++      }
++    }
++  }
++  scene->film->set_cryptomatte_passes(static_cast<CryptomatteType>(cryptomatte_passes));
++  scene->film->set_cryptomatte_depth(cryptomatteDepth);
++
+   // With its own pass the shadow is left out of the beauty, otherwise it goes into the alpha
+   scene->film->set_use_approximate_shadow_catcher(!shadow_catcher);
+ }
+ 
++void HdCyclesSession::UpdateCryptomatteManifests()
++{
++  for (const HdRenderPassAovBinding &aovBinding : _aovBindings) {
++    if (aovBinding.renderBuffer && FindCryptomatte(aovBinding.aovName) != CRYPT_NONE) {
++      static_cast<HdCyclesRenderBuffer *>(aovBinding.renderBuffer)
++          ->SetCryptomatte(aovBinding.aovName,
++                           cryptomatteDepth,
++                           CryptomatteMetadata(session->scene.get(), aovBinding.aovName));
++    }
++  }
++}
++
+ void HdCyclesSession::RemoveAovBinding(HdRenderBuffer *renderBuffer)
+ {
+   for (HdRenderPassAovBinding &aovBinding : _aovBindings) {
+diff --git a/src/hydra/session.h b/src/hydra/session.h
+index 87af6093b..0cdef1a11 100644
+--- a/src/hydra/session.h
++++ b/src/hydra/session.h
+@@ -108,6 +108,9 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
+ 
+   void SyncAovBindings(const PXR_NS::HdRenderPassAovBindingVector &aovBindings);
+ 
++  /* Give the names in the scene to the cryptomatte buffers. The scene must be locked. */
++  void UpdateCryptomatteManifests();
++
+   void RemoveAovBinding(PXR_NS::HdRenderBuffer *renderBuffer);
+ 
+   CCL_NS::Session *session;
+@@ -121,6 +124,9 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
+ 
+   /* Dome lights are left out of the alpha */
+   bool filmTransparent = false;
++
++  /* Number of cryptomatte passes, with two ids each */
++  int cryptomatteDepth = 3;
+   /* A volume field was replaced, set until the volumes are synced again. */
+   bool volumeFieldsChanged = false;
+   double fps = 24.0;

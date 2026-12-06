@@ -1,0 +1,18 @@
+#usda 1.0
+(
+    subLayers = [@properties.usda@]
+)
+
+over "World"
+{
+    over "geo"
+    {
+        over "floor" (active = false)
+        {
+        }
+    }
+
+    over "env" (active = false)
+    {
+    }
+}

@@ -1,0 +1,370 @@
+Summary: Light linking and shadow linking: a light's Light Link and Shadow Link collections choose which objects (and instances) it lights and which cast its shadows.
+hydra: light and shadow linking from UsdLux collections.
+
+A scene index plugin adds HdsiLightLinkingSceneIndex for Cycles. It gives each light's
+collection:lightLink and collection:shadowLink a category token (empty when the collection holds
+everything) and lists the categories of each geometry prim and of each native instance.
+
+The session keeps the categories of every Cycles object and the links of every light. Before a
+scene update, objects in the same linked categories share a Cycles light set (and shadow set),
+and each linked light's set membership holds the sets of the objects in its collection. Up to 63
+different combinations, as in Cycles.
+diff --git a/src/hydra/geometry.inl b/src/hydra/geometry.inl
+--- a/src/hydra/geometry.inl
++++ b/src/hydra/geometry.inl
+@@ -14,6 +14,8 @@
+ #include "scene/scene.h"
+ #include "util/hash.h"
+ 
++#include <pxr/imaging/hd/categoriesSchema.h>
++#include <pxr/imaging/hd/instanceCategoriesSchema.h>
+ #include <pxr/imaging/hd/materialBindingSchema.h>
+ #include <pxr/imaging/hd/materialBindingsSchema.h>
+ #include <pxr/imaging/hd/primOriginSchema.h>
+@@ -44,7 +46,8 @@
+ {
+   return HdChangeTracker::DirtyPrimID | HdChangeTracker::DirtyTransform |
+          HdChangeTracker::DirtyMaterialId | HdChangeTracker::DirtyVisibility |
+-         HdChangeTracker::DirtyInstancer | HdChangeTracker::DirtyPrimvar;
++         HdChangeTracker::DirtyInstancer | HdChangeTracker::DirtyPrimvar |
++         HdChangeTracker::DirtyCategories;
+ }
+ 
+ template<typename Base, typename CyclesBase>
+@@ -190,6 +193,38 @@
+     }
+   }
+ 
++  // Light and shadow linking: the categories this prim is in, plus those of each instance
++  if (*dirtyBits & (HdChangeTracker::DirtyCategories | HdChangeTracker::DirtyTransform |
++                    HdChangeTracker::DirtyInstancer | HdChangeTracker::DirtyInstanceIndex))
++  {
++    const VtArray<TfToken> own = HdCategoriesSchema::GetFromParent(primDs).GetIncludedCategoryNames();
++    HdVectorDataSourceHandle perInstance;
++    const SdfPath &instancerId = Base::GetInstancerId();
++    if (!instancerId.IsEmpty()) {
++      const HdSceneIndexPrim instancerPrim = GetPrim(sceneDelegate, instancerId);
++      const auto *const instancer = sceneDelegate->GetRenderIndex().GetInstancer(instancerId);
++      /* Instance i is instance i of the instancer only without nested instancers. */
++      if (instancer && instancer->GetParentId().IsEmpty()) {
++        perInstance =
++            HdInstanceCategoriesSchema::GetFromParent(instancerPrim.dataSource).GetCategoriesValues();
++      }
++      if (perInstance && perInstance->GetNumElements() != _instances.size()) {
++        perInstance = nullptr;
++      }
++    }
++    HdCyclesSession *const session = static_cast<HdCyclesSession *>(renderParam);
++    for (size_t i = 0; i < _instances.size(); ++i) {
++      std::vector<TfToken> categories(own.begin(), own.end());
++      if (perInstance) {
++        const VtArray<TfToken> extra =
++            HdCategoriesSchema(HdContainerDataSource::Cast(perInstance->GetElement(i)))
++                .GetIncludedCategoryNames();
++        categories.insert(categories.end(), extra.begin(), extra.end());
++      }
++      session->SetObjectCategories(_instances[i], std::move(categories));
++    }
++  }
++
+   // Cryptomatte name, where the prim is in the scene also when it is instanced
+   SdfPath originPath = HdPrimOriginSchema::GetFromParent(primDs).GetOriginPath(
+       HdPrimOriginSchemaTokens->scenePath);
+diff --git a/src/hydra/implicit_surface_scene_index_plugin.cpp b/src/hydra/implicit_surface_scene_index_plugin.cpp
+--- a/src/hydra/implicit_surface_scene_index_plugin.cpp
++++ b/src/hydra/implicit_surface_scene_index_plugin.cpp
+@@ -8,6 +8,7 @@
+ #include <pxr/imaging/hd/sceneIndexPluginRegistry.h>
+ #include <pxr/imaging/hd/tokens.h>
+ #include <pxr/imaging/hdsi/implicitSurfaceSceneIndex.h>
++#include <pxr/imaging/hdsi/lightLinkingSceneIndex.h>
+ 
+ PXR_NAMESPACE_OPEN_SCOPE
+ 
+@@ -17,6 +18,7 @@
+ TF_REGISTRY_FUNCTION(TfType)
+ {
+   HdSceneIndexPluginRegistry::Define<HdCycles_ImplicitSurfaceSceneIndexPlugin>();
++  HdSceneIndexPluginRegistry::Define<HdCycles_LightLinkingSceneIndexPlugin>();
+ }
+ 
+ TF_REGISTRY_FUNCTION(HdSceneIndexPlugin)
+@@ -27,6 +29,12 @@
+       nullptr,
+       0,
+       HdSceneIndexPluginRegistry::InsertionOrderAtStart);
++  HdSceneIndexPluginRegistry::GetInstance().RegisterSceneIndexForRenderer(
++      renderer_display_name,
++      TfToken("HdCycles_LightLinkingSceneIndexPlugin"),
++      nullptr,
++      0,
++      HdSceneIndexPluginRegistry::InsertionOrderAtEnd);
+ }
+ 
+ HdCycles_ImplicitSurfaceSceneIndexPlugin::HdCycles_ImplicitSurfaceSceneIndexPlugin() = default;
+@@ -54,4 +62,12 @@
+   return HdsiImplicitSurfaceSceneIndex::New(inputScene, args);
+ }
+ 
++HdCycles_LightLinkingSceneIndexPlugin::HdCycles_LightLinkingSceneIndexPlugin() = default;
++
++HdSceneIndexBaseRefPtr HdCycles_LightLinkingSceneIndexPlugin::_AppendSceneIndex(
++    const HdSceneIndexBaseRefPtr &inputScene, const HdContainerDataSourceHandle & /*inputArgs*/)
++{
++  return HdsiLightLinkingSceneIndex::New(inputScene, nullptr);
++}
++
+ PXR_NAMESPACE_CLOSE_SCOPE
+diff --git a/src/hydra/implicit_surface_scene_index_plugin.h b/src/hydra/implicit_surface_scene_index_plugin.h
+--- a/src/hydra/implicit_surface_scene_index_plugin.h
++++ b/src/hydra/implicit_surface_scene_index_plugin.h
+@@ -21,4 +21,14 @@
+                                            const HdContainerDataSourceHandle &inputArgs) override;
+ };
+ 
++/* Computes light linking categories from the lightLink and shadowLink collections of lights. */
++class HdCycles_LightLinkingSceneIndexPlugin final : public HdSceneIndexPlugin {
++ public:
++  HdCycles_LightLinkingSceneIndexPlugin();
++
++ protected:
++  HdSceneIndexBaseRefPtr _AppendSceneIndex(const HdSceneIndexBaseRefPtr &inputScene,
++                                           const HdContainerDataSourceHandle &inputArgs) override;
++};
++
+ PXR_NAMESPACE_CLOSE_SCOPE
+diff --git a/src/hydra/light.cpp b/src/hydra/light.cpp
+--- a/src/hydra/light.cpp
++++ b/src/hydra/light.cpp
+@@ -203,6 +203,12 @@
+ 
+     _object->set_lightgroup(ustring(LightProperty(lightDs, "lightgroup")));
+ 
++    /* Light linking: category tokens of the lightLink and shadowLink collections. */
++    static_cast<HdCyclesSession *>(renderParam)
++        ->SetLightLinks(_object,
++                        GetTypedValue<TfToken>(lightDs, HdTokens->lightLink, TfToken()),
++                        GetTypedValue<TfToken>(lightDs, HdTokens->shadowLink, TfToken()));
++
+     _light->set_strength(strength);
+     _light->set_is_enabled(visible);
+ 
+diff --git a/src/hydra/resources/plugInfo.json b/src/hydra/resources/plugInfo.json
+--- a/src/hydra/resources/plugInfo.json
++++ b/src/hydra/resources/plugInfo.json
+@@ -17,6 +17,14 @@
+                         "loadWithRenderer": "Cycles",
+                         "displayName": "Cycles implicit surfaces",
+                         "priority": 0
++                    },
++                    "HdCycles_LightLinkingSceneIndexPlugin": {
++                        "bases": [
++                            "HdSceneIndexPlugin"
++                        ],
++                        "loadWithRenderer": "Cycles",
++                        "displayName": "Cycles light linking",
++                        "priority": 0
+                     }
+                 }
+             },
+diff --git a/src/hydra/session.cpp b/src/hydra/session.cpp
+--- a/src/hydra/session.cpp
++++ b/src/hydra/session.cpp
+@@ -16,9 +16,13 @@
+ #include "scene/shader_graph.h"
+ #include "scene/shader_nodes.h"
+ #include "session/session.h"
++#include "util/log.h"
+ #include "util/tbb.h"
+ 
++#include <algorithm>
+ #include <cmath>
++#include <map>
++#include <set>
+ #include <iterator>
+ 
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+@@ -174,6 +178,131 @@
+ void HdCyclesSession::DeleteNode(Object *node)
+ {
+   _deletedObjects.insert(node);
++  if (_objectCategories.erase(node) + _lightLinks.erase(node)) {
++    _lightLinksChanged = true;
++  }
++}
++
++void HdCyclesSession::SetObjectCategories(Object *object, std::vector<TfToken> categories)
++{
++  std::sort(categories.begin(), categories.end());
++  categories.erase(std::unique(categories.begin(), categories.end()), categories.end());
++  auto it = _objectCategories.find(object);
++  if (it == _objectCategories.end()) {
++    if (categories.empty()) {
++      return;
++    }
++    it = _objectCategories.emplace(object, std::vector<TfToken>()).first;
++  }
++  if (it->second != categories) {
++    it->second = std::move(categories);
++    _lightLinksChanged = true;
++  }
++}
++
++void HdCyclesSession::SetLightLinks(Object *light,
++                                    const TfToken &lightLink,
++                                    const TfToken &shadowLink)
++{
++  const auto links = std::make_pair(lightLink, shadowLink);
++  auto it = _lightLinks.find(light);
++  if (it == _lightLinks.end()) {
++    if (lightLink.IsEmpty() && shadowLink.IsEmpty()) {
++      return;
++    }
++    _lightLinks.emplace(light, links);
++    _lightLinksChanged = true;
++  }
++  else if (it->second != links) {
++    it->second = links;
++    _lightLinksChanged = true;
++  }
++}
++
++void HdCyclesSession::UpdateLightLinks()
++{
++  if (!_lightLinksChanged) {
++    return;
++  }
++  _lightLinksChanged = false;
++
++  /* One pass for light linking (receivers), one for shadow linking (blockers). */
++  for (const bool shadow : {false, true}) {
++    std::set<TfToken> linked;
++    for (const auto &[light, links] : _lightLinks) {
++      const TfToken &category = shadow ? links.second : links.first;
++      if (!category.IsEmpty()) {
++        linked.insert(category);
++      }
++    }
++
++    /* Objects in the same linked categories form a set; set 0 is in none. */
++    std::map<std::vector<TfToken>, uint> sets;
++    bool overflow = false;
++    for (auto &[object, categories] : _objectCategories) {
++      std::vector<TfToken> key;
++      for (const TfToken &category : categories) {
++        if (linked.count(category)) {
++          key.push_back(category);
++        }
++      }
++      uint set = 0;
++      if (!key.empty()) {
++        auto it = sets.find(key);
++        if (it == sets.end()) {
++          if (sets.size() + 1 < LIGHT_LINK_SET_MAX) {
++            it = sets.emplace(key, uint(sets.size() + 1)).first;
++          }
++          else {
++            overflow = true;
++          }
++        }
++        if (it != sets.end()) {
++          set = it->second;
++        }
++      }
++      if (shadow) {
++        object->set_blocker_shadow_set(set);
++      }
++      else {
++        object->set_receiver_light_set(set);
++      }
++      object->tag_update(session->scene.get());
++    }
++    if (overflow) {
++      LOG_WARNING << "Cycles supports " << LIGHT_LINK_SET_MAX - 1 << " different combinations of "
++                  << (shadow ? "shadow" : "light") << " links, more are ignored";
++    }
++
++    for (const auto &[light, links] : _lightLinks) {
++      const TfToken &category = shadow ? links.second : links.first;
++      uint64_t membership = LIGHT_LINK_MASK_ALL;
++      if (!category.IsEmpty()) {
++        membership = 0;
++        for (const auto &[key, set] : sets) {
++          if (std::binary_search(key.begin(), key.end(), category)) {
++            membership |= uint64_t(1) << set;
++          }
++        }
++      }
++      if (shadow) {
++        light->set_shadow_set_membership(membership);
++      }
++      else {
++        light->set_light_set_membership(membership);
++      }
++      light->tag_update(session->scene.get());
++    }
++  }
++
++  /* Objects back in no linked category: forget them. */
++  for (auto it = _objectCategories.begin(); it != _objectCategories.end();) {
++    it = it->second.empty() ? _objectCategories.erase(it) : std::next(it);
++  }
++  for (auto it = _lightLinks.begin(); it != _lightLinks.end();) {
++    const bool unlinked = it->second.first.IsEmpty() && it->second.second.IsEmpty();
++    it = unlinked ? _lightLinks.erase(it) : std::next(it);
++  }
+ }
+ 
+ void HdCyclesSession::DeleteNode(Geometry *node)
+@@ -211,6 +340,7 @@
+   Scene *const scene = session->scene.get();
+ 
+   FlushDeletedNodes();
++  UpdateLightLinks();
+ 
+   // Update background depending on presence of a background light
+   if (scene->light_manager->need_update()) {
+diff --git a/src/hydra/session.h b/src/hydra/session.h
+--- a/src/hydra/session.h
++++ b/src/hydra/session.h
+@@ -5,6 +5,10 @@
+ 
+ #pragma once
+ 
++#include <unordered_map>
++#include <utility>
++#include <vector>
++
+ #include "hydra/config.h"
+ #include "scene/pass.h"
+ #include "util/param.h"
+@@ -171,6 +175,16 @@
+   /* Object id pass values to primId or instanceId values (-1 where nothing was hit). */
+   void ResolvePassIds(const float *ids, size_t count, int *out, bool instance) const;
+ 
++  /* Light linking. HdsiLightLinkingSceneIndex gives each light's lightLink and shadowLink
++   * collection a category token (empty when it holds everything) and lists the categories each
++   * geometry prim is in. UpdateScene turns them into Cycles light and shadow sets: objects in the
++   * same categories share a set, and a linked light's membership holds the sets of the objects in
++   * its collection. The scene must be locked. */
++  void SetObjectCategories(CCL_NS::Object *object, std::vector<PXR_NS::TfToken> categories);
++  void SetLightLinks(CCL_NS::Object *light,
++                     const PXR_NS::TfToken &lightLink,
++                     const PXR_NS::TfToken &shadowLink);
++
+  private:
+   struct PassIdBlock {
+     int count;
+@@ -191,7 +205,12 @@
+   CCL_NS::set<CCL_NS::Geometry *> _deletedGeometry;
+   CCL_NS::set<CCL_NS::Shader *> _deletedShaders;
+ 
++  std::unordered_map<CCL_NS::Object *, std::vector<PXR_NS::TfToken>> _objectCategories;
++  std::unordered_map<CCL_NS::Object *, std::pair<PXR_NS::TfToken, PXR_NS::TfToken>> _lightLinks;
++  bool _lightLinksChanged = false;
++
+   void FlushDeletedNodes();
++  void UpdateLightLinks();
+ };
+ 
+ HDCYCLES_NAMESPACE_CLOSE_SCOPE

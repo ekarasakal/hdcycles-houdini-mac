@@ -1,0 +1,58 @@
+Summary: Volumes whose shader has a constant density (it reads no field) now render, over the same region as in Karma.
+Render volumes whose shader reads no field.
+
+Cycles builds a volume's bounding mesh from the grids its shader reads. A shader with a constant
+density (a Karma Volume with constant coefficients, say) reads none, so the volume rendered
+nothing. Karma renders such a shader over the active voxels of the volume's fields. The density
+field (or the first field that is not a velocity) is now added as a voxel attribute named
+__bounds_<field> for the bounds alone. Matches Karma XPU in extent and color.
+diff --git a/src/hydra/volume.cpp b/src/hydra/volume.cpp
+--- a/src/hydra/volume.cpp
++++ b/src/hydra/volume.cpp
+@@ -51,6 +51,11 @@
+     HdVolumeFieldBindingSchema bindings = HdVolumeFieldBindingSchema::GetFromParent(
+         prim.dataSource);
+ 
++    /* A field to size the volume by when the shader reads none (a constant density). */
++    HdCyclesField *boundsField = nullptr;
++    TfToken boundsName;
++    bool anyGrid = false;
++
+     for (const TfToken &fieldName : bindings.GetVolumeFieldBindingNames()) {
+       auto pathDs = bindings.GetVolumeFieldBinding(fieldName);
+       if (!pathDs) {
+@@ -69,10 +74,18 @@
+           std = ATTR_STD_VOLUME_VELOCITY;
+         }
+ 
++        if (std != ATTR_STD_VOLUME_VELOCITY &&
++            (!boundsField || fieldName == TfToken("density")) && boundsName != "density")
++        {
++          boundsField = openvdbAsset;
++          boundsName = fieldName;
++        }
++
+         // Skip attributes that are not needed
+         if ((std != ATTR_STD_NONE && _geom->need_attribute(scene, std)) ||
+             _geom->need_attribute(scene, name))
+         {
++          anyGrid = true;
+           Attribute *const attr = (std != ATTR_STD_NONE) ?
+                                       _geom->attributes.add(std) :
+                                       _geom->attributes.add(name, TypeFloat, ATTR_ELEMENT_VOXEL);
+@@ -81,6 +94,15 @@
+       }
+     }
+ 
++    /* Cycles builds the volume's bounds from the grids its shader reads. Karma renders a shader
++     * that reads none (a constant density) over the active voxels of the volume's fields, so the
++     * density field (or the first other one) is added for the bounds alone. */
++    if (!anyGrid && boundsField) {
++      Attribute *const attr = _geom->attributes.add(
++          ustring("__bounds_" + boundsName.GetString()), TypeFloat, ATTR_ELEMENT_VOXEL);
++      attr->data_voxel_for_write() = boundsField->GetImageHandle();
++    }
++
+     _geom->merge_grids(scene);
+ 
+     /* Replacing the grids does not modify any socket, but the mesh depends on them. */

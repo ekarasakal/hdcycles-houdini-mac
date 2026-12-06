@@ -1,0 +1,267 @@
+Summary: Faster viewport on big screens: no render tiles in the viewport (a viewport over 2048x2048 pixels rendered its halves one after the other) and the AOVs copied to Houdini in parallel.
+Viewport without tiles, AOVs copied in parallel, and timing of Houdini's calls.
+
+Measured with tests/viewport_interact.py on the Mac Studio, dragging the camera in a maximized
+Solaris viewer (3692x1510 pixels on a Retina screen):
+
+- Cycles' auto tiling (tiles of 2048x2048) was on in the viewport too, so a viewport with more
+  than 4.2 million pixels was rendered in two tiles one after the other: after each camera change
+  the right part waited for all samples of the left one, and the 77 mouse moves of the test drag
+  took Houdini 23 s to get through. The viewport now renders without tiles, as Blender's does
+  (husk keeps them); the same drag takes 6 s, against 33 s with Karma XPU.
+- The output driver copies the AOVs (color, depth, primId, instanceId) to Houdini's buffers at the
+  same time instead of one after the other: 27-44 ms instead of 33-55 ms per tile at that size,
+  7-10 ms instead of 8-12 ms at 2208x852. PathTraceTile copies the render buffers from the device
+  under a lock, as several threads may now read passes.
+- With HDCYCLES_DEBUG_CAMERA set, the once-a-second "hdCycles execute" line also gives the time
+  spent in HdCyclesRenderPass::_Execute and Session::draw and the longest gap between two calls.
+
+diff --git a/src/hydra/render_pass.cpp b/src/hydra/render_pass.cpp
+--- a/src/hydra/render_pass.cpp
++++ b/src/hydra/render_pass.cpp
+@@ -183,16 +183,49 @@
+   Session *const session = _renderParam->session;
+ 
+   static const bool debug = getenv("HDCYCLES_DEBUG_CAMERA") != nullptr;
++  // Time spent in this call and in drawing, for HDCYCLES_DEBUG_CAMERA
++  static double execTime = 0.0, execMax = 0.0, drawTime = 0.0, drawMax = 0.0, gapMax = 0.0,
++                previous = 0.0;
++  const auto clock = []() {
++    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++  };
++  struct ExecTimer {
++    bool on;
++    double start;
++    double (*clock)();
++    ~ExecTimer()
++    {
++      if (on) {
++        const double t = clock() - start;
++        execTime += t;
++        execMax = std::max(execMax, t);
++      }
++    }
++  } execTimer{debug, debug ? clock() : 0.0, +clock};
+   if (debug) {
+     static int calls = 0, locked = 0;
+     static double last = 0.0;
+-    const double now = std::chrono::duration<double>(
+-                           std::chrono::steady_clock::now().time_since_epoch())
+-                           .count();
++    const double now = execTimer.start;
++    if (previous > 0.0) {
++      gapMax = std::max(gapMax, now - previous);
++    }
++    previous = now;
+     ++calls;
+     if (now - last >= 1.0) {
+-      fprintf(stderr, "hdCycles execute: %.3f %d calls, %d skipped (scene locked)\n", now, calls, locked);
++      fprintf(stderr,
++              "hdCycles execute: %.3f %d calls, %d skipped (scene locked), execute %.1f ms "
++              "(max %.1f), draw %.1f ms (max %.1f), max gap %.1f ms\n",
++              now,
++              calls,
++              locked,
++              execTime * 1000.0,
++              execMax * 1000.0,
++              drawTime * 1000.0,
++              drawMax * 1000.0,
++              gapMax * 1000.0);
+       calls = locked = 0;
++      execTime = execMax = drawTime = drawMax = gapMax = 0.0;
+       last = now;
+     }
+     if (!scene->mutex.try_lock()) {
+@@ -340,7 +373,13 @@
+     session->start();
+   }
+ 
++  const double drawStart = debug ? clock() : 0.0;
+   session->draw();
++  if (debug) {
++    const double t = clock() - drawStart;
++    drawTime += t;
++    drawMax = std::max(drawMax, t);
++  }
+ }
+ 
+ void HdCyclesRenderPass::_MarkCollectionDirty() {}
+diff --git a/src/hydra/render_delegate.cpp b/src/hydra/render_delegate.cpp
+--- a/src/hydra/render_delegate.cpp
++++ b/src/hydra/render_delegate.cpp
+@@ -133,6 +133,10 @@
+         VtValue::Cast<bool>(setting(HdCyclesViewportTokens->lowResStart)).GetWithDefault(true);
+     params.pixel_size = std::clamp(
+         VtValue::Cast<int>(setting(HdCyclesViewportTokens->pixelSize)).GetWithDefault(1), 1, 8);
++    // No tiles in the viewport, as in Blender's: a viewport over 2048x2048 pixels (a maximized
++    // viewer on a Retina screen) was rendered in two tiles one after the other, so after each
++    // camera change the second tile waited for all samples of the first.
++    params.use_auto_tile = false;
+   }
+   if (const char *e = getenv("HDCYCLES_RESOLUTION_DIVIDER")) {
+     params.use_resolution_divider = atoi(e) != 0;
+diff --git a/src/hydra/output_driver.cpp b/src/hydra/output_driver.cpp
+--- a/src/hydra/output_driver.cpp
++++ b/src/hydra/output_driver.cpp
+@@ -8,10 +8,13 @@
+ #include "hydra/render_buffer.h"
+ #include "hydra/session.h"
+ 
++#include "util/tbb.h"
++
+ #include <algorithm>
+ #include <chrono>
+ #include <cstdio>
+ #include <cstdlib>
++#include <mutex>
+ #include <string>
+ 
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+@@ -68,35 +71,38 @@
+     }
+   } report{start, tile, _renderParam, +now, {}};
+ 
+-  std::vector<float> pixels;
+   // primId and instanceId both come from the object id pass (named primId), read once
+   std::vector<float> objectIds;
+   int objectIdsRead = 0; /* 1: read, -1: missing */
++  std::mutex reportMutex;
+ 
+-  for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindings()) {
++  const auto copy = [&](const HdRenderPassAovBinding &aovBinding) {
++    std::vector<float> pixels;
+     // Time of each AOV for HDCYCLES_DEBUG_CAMERA
+     struct Part {
+       Report &report;
++      std::mutex &mutex;
+       const TfToken &name;
+       double start;
+       ~Part()
+       {
+         if (start != 0.0) {
++          const std::lock_guard<std::mutex> lock(mutex);
+           char text[64];
+           snprintf(text, sizeof(text), "%s%s %.1f", report.parts.empty() ? "" : ", ",
+                    name.GetText(), (report.clock() - start) * 1000.0);
+           report.parts += text;
+         }
+       }
+-    } part{report, aovBinding.aovName, debug ? now() : 0.0};
++    } part{report, reportMutex, aovBinding.aovName, debug ? now() : 0.0};
+     if (auto *const renderBuffer = static_cast<HdCyclesRenderBuffer *>(aovBinding.renderBuffer)) {
+       if (aovBinding == _renderParam->GetDisplayAovBinding() && renderBuffer->IsResourceUsed()) {
+-        continue;  // Display AOV binding is already updated by Cycles display driver
++        return;  // Display AOV binding is already updated by Cycles display driver
+       }
+ 
+       const HdFormat format = renderBuffer->GetFormat();
+       if (format == HdFormatInvalid) {
+-        continue;  // Skip invalid AOV bindings
++        return;  // Skip invalid AOV bindings
+       }
+ 
+       const size_t bufferChannels = HdGetComponentCount(format);
+@@ -144,21 +150,15 @@
+           renderBuffer->WritePixels(pixels.data(), offset, size, int(bufferChannels));
+           renderBuffer->Unmap();
+         }
+-        continue;
++        return;
+       }
+       if (aovBinding.aovName == HdAovTokens->primId ||
+           aovBinding.aovName == HdAovTokens->instanceId)
+       {
+         const size_t count = size_t(tile.size.x) * tile.size.y;
+-        if (objectIdsRead == 0) {
+-          objectIds.resize(count);
+-          objectIdsRead = tile.get_pass_pixels(HdAovTokens->primId.GetString(), 1, objectIds.data()) ?
+-                              1 :
+-                              -1;
+-        }
+         if (objectIdsRead < 0) {
+           TF_RUNTIME_ERROR("Could not find pass for AOV '%s'", aovBinding.aovName.GetText());
+-          continue;
++          return;
+         }
+         const bool instance = aovBinding.aovName == HdAovTokens->instanceId;
+         if (format == HdFormatInt32 && tile.offset.x == 0 && tile.offset.y == 0 &&
+@@ -184,7 +184,7 @@
+                                     true);
+           renderBuffer->Unmap();
+         }
+-        continue;
++        return;
+       }
+       // Avoid extra copy by mapping render buffer directly when dimensions/format match the tile
+       if (channels == bufferChannels && tile.offset.x == 0 && tile.offset.y == 0 && tile.size.x == renderBuffer->GetWidth() &&
+@@ -217,7 +217,27 @@
+         }
+       }
+     }
++  };
++
++  // Copy the AOVs at the same time: each copy alone uses the CPU's cores poorly. The object ids
++  // that primId and instanceId share are read first.
++  const HdRenderPassAovBindingVector &bindings = _renderParam->GetAovBindings();
++  bool needIds = false;
++  for (const HdRenderPassAovBinding &b : bindings) {
++    needIds |= b.renderBuffer && (b.aovName == HdAovTokens->primId ||
++                                  b.aovName == HdAovTokens->instanceId);
++  }
++  if (needIds) {
++    objectIds.resize(size_t(tile.size.x) * tile.size.y);
++    objectIdsRead = tile.get_pass_pixels(HdAovTokens->primId.GetString(), 1, objectIds.data()) ?
++                        1 :
++                        -1;
+   }
++  // Isolated, so that a thread waiting inside one copy does not start another one on top of it
++  // (get_pass_pixels keeps a buffer per thread)
++  parallel_for(size_t(0), bindings.size(), [&](const size_t i) {
++    isolate_task([&] { copy(bindings[i]); });
++  });
+ 
+   return true;
+ }
+diff --git a/src/integrator/path_trace_tile.cpp b/src/integrator/path_trace_tile.cpp
+--- a/src/integrator/path_trace_tile.cpp
++++ b/src/integrator/path_trace_tile.cpp
+@@ -34,10 +34,13 @@
+   /* NOTE: The code relies on a fact that session is fully update and no scene/buffer modification
+    * is happening while this function runs. */
+ 
+-  if (!copied_from_device_) {
+-    /* Copy from device on demand. */
+-    path_trace_.copy_render_tile_from_device();
+-    copied_from_device_ = true;
++  {
++    const thread_scoped_lock lock(copy_mutex_);
++    if (!copied_from_device_) {
++      /* Copy from device on demand. */
++      path_trace_.copy_render_tile_from_device();
++      copied_from_device_ = true;
++    }
+   }
+ 
+   const BufferParams &buffer_params = path_trace_.get_render_tile_params();
+diff --git a/src/integrator/path_trace_tile.h b/src/integrator/path_trace_tile.h
+--- a/src/integrator/path_trace_tile.h
++++ b/src/integrator/path_trace_tile.h
+@@ -6,6 +6,8 @@
+ 
+ #include "session/output_driver.h"
+ 
++#include "util/thread.h"
++
+ CCL_NAMESPACE_BEGIN
+ 
+ /* PathTraceTile
+@@ -28,6 +30,8 @@
+  private:
+   PathTrace &path_trace_;
+   mutable bool copied_from_device_;
++  /* Output drivers may read passes from several threads at once. */
++  mutable thread_mutex copy_mutex_;
+ };
+ 
+ CCL_NAMESPACE_END

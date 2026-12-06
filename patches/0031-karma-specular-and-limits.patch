@@ -1,0 +1,260 @@
+Summary: Lighting and specular closer to Karma: Karma's bounce limits by default, Karma's Fresnel on rough surfaces, standard_surface metals and the default material on floors.
+Match Karma's ray limits, specular Fresnel and metals.
+
+Measured against Karma XPU on floors and spheres under a dome.
+
+- Integrator defaults are Karma's ray limits: diffuse 1, glossy 4, transmission 4, volume 0, at
+  most 12 bounces in all (Blender's are 7 each). An interior lit through a window was 70%
+  brighter than in Karma, now within 0.2%. The Cycles Render Settings LOP takes its defaults from
+  these sockets.
+- Karma XPU's dielectric specular follows Schlick's Fresnel from F0, for standard_surface,
+  OpenPBR and UsdPreviewSurface alike; the exact Fresnel was up to 25-33% brighter on rough
+  surfaces away from normal incidence. The Principled BSDF has a new Schlick Fresnel option
+  (passed in a spare byte of SVMNodePrincipledBsdfData; the specular's generalized Schlick
+  exponent is then 5 instead of the exact Fresnel), set by the MaterialX converters, the
+  UsdPreviewSurface and the default material. Roughness 0.5 is now within 7%, 0.8 within 6-25%.
+- standard_surface metals use its own conductor: complex IOR from base and edge color by
+  Gulbrandsen's artistic IOR, in a Metallic BSDF (physical conductor) mixed by metalness, with
+  emission added on top. Cycles' F82 metal stayed near the base color where Karma brightens toward
+  the edge color: 15-30% darker, now within 6% at roughness 0.5. With a coat, thin film or
+  opacity, which the mix would not cover, the Principled metal stays.
+- The default material fades its base color toward grazing angles, 1 - 0.19 * facing^2.1, as
+  Karma's does: a floor seen at a low angle was 18% brighter, now within 3%.
+
+Changing the kernel recompiles the Metal kernels once.
+diff --git a/src/hydra/material.cpp b/src/hydra/material.cpp
+--- a/src/hydra/material.cpp
++++ b/src/hydra/material.cpp
+@@ -697,6 +697,8 @@
+   /* Like Karma, which renders UsdPreviewSurface with MaterialX's graph: single scattering GGX,
+    * and opacity as the spec's opacityMode says. */
+   bsdf->set_distribution(CLOSURE_BSDF_MICROFACET_GGX_GLASS_ID);
++  /* Karma XPU's dielectric specular uses Schlick's Fresnel (generalized_schlick_bsdf). */
++  bsdf->set_schlick_fresnel(true);
+ 
+   /* Cutouts. */
+   const float threshold = GetNodeParameter(
+diff --git a/src/hydra/materialx.cpp b/src/hydra/materialx.cpp
+--- a/src/hydra/materialx.cpp
++++ b/src/hydra/materialx.cpp
+@@ -2312,6 +2312,9 @@
+   Set(bsdf, "Sheen Roughness", s("sheen_roughness", 0.3f));
+   /* standard_surface's sheen_bsdf is Conty-Kulla; OpenPBR's fuzz is Zeltner, Cycles' own. */
+   bsdf->set_sheen_distribution(CLOSURE_BSDF_SHEEN_CHARLIE_ID);
++  /* Karma XPU's dielectric specular follows Schlick's Fresnel from F0 (measured: up to 25% less
++   * than the exact Fresnel away from normal incidence on rough surfaces). */
++  bsdf->set_schlick_fresnel(true);
+   Set(bsdf, "Coat Weight", s("coat", 0.0f));
+   Set(bsdf, "Coat Tint", c("coat_color"));
+   Set(bsdf, "Coat Roughness", s("coat_roughness", 0.1f));
+@@ -2325,6 +2328,68 @@
+   SetNormal(node, "normal", bsdf, "Normal");
+   SetNormal(node, "coat_normal", bsdf, "Coat Normal");
+   Absorption(transmissionColor, depth, transmission);
++
++  /* Metals: standard_surface's conductor takes its complex IOR from the base color and the
++   * edge color by Gulbrandsen's artistic IOR. Cycles' F82 metal stays near the base color up to
++   * steep angles, where Karma's conductor brightens toward the edge color: rough metals were
++   * 15-25% darker than in Karma, now within 6%. The conductor is mixed by metalness, as
++   * standard_surface does. With a coat, thin film or opacity, which the mix would not cover,
++   * the Principled BSDF's own metal stays. */
++  const Value metalness = s("metalness", 0.0f);
++  const auto isConst = [&](const char *name, const float v) {
++    const Value x = s(name, v);
++    return x.IsConstant() && x.v[0] == v;
++  };
++  const Value opacityCheck = c("opacity");
++  const bool opaque = opacityCheck.IsConstant() && opacityCheck.v[0] == 1.0f &&
++                      opacityCheck.v[1] == 1.0f && opacityCheck.v[2] == 1.0f;
++  if (!(metalness.IsConstant() && metalness.v[0] == 0.0f) && isConst("coat", 0.0f) &&
++      isConst("thin_film_thickness", 0.0f) && opaque)
++  {
++    Set(bsdf, "Metallic", Const(0.0f));
++    const Value one = Const(1.0f, 1.0f, 1.0f);
++    const Value r = Clamp(Mul(c("base_color"), s("base", 1.0f)), Const(0.0f), Const(0.99f));
++    const Value g = Mul(c("specular_color"), s("specular", 1.0f));
++    const Value sr = Pow(r, Const(0.5f, 0.5f, 0.5f));
++    const Value nMin = Div(Sub(one, r), Add(one, r));
++    const Value nMax = Div(Add(one, sr), Sub(one, sr));
++    const Value ior = Mix(nMax, nMin, g);
++    const Value np1 = Add(ior, one), nm1 = Sub(ior, one);
++    const Value k2 = Div(Sub(Mul(r, Mul(np1, np1)), Mul(nm1, nm1)), Sub(one, r));
++    const Value extinction = Pow(Clamp(k2, Const(0.0f), Const(1e6f)), Const(0.5f, 0.5f, 0.5f));
++
++    MetallicBsdfNode *const metal = Create<MetallicBsdfNode>();
++    metal->set_fresnel_type(CLOSURE_BSDF_PHYSICAL_CONDUCTOR);
++    metal->set_distribution(CLOSURE_BSDF_MICROFACET_MULTI_GGX_ID);
++    Set(metal, "IOR", ior);
++    Set(metal, "Extinction", extinction);
++    Set(metal, "Roughness", s("specular_roughness", 0.2f));
++    Set(metal, "Anisotropy", s("specular_anisotropy", 0.0f));
++    Set(metal, "Rotation", s("specular_rotation", 0.0f));
++    SetNormal(node, "normal", metal, "Normal");
++
++    /* Emission is added on top, not mixed. */
++    Set(bsdf, "Emission Strength", Const(0.0f));
++    MixClosureNode *const mix = Create<MixClosureNode>();
++    Set(mix, "Fac", metalness);
++    _graph->connect(bsdf->output("BSDF"), mix->input("Closure1"));
++    _graph->connect(metal->output("BSDF"), mix->input("Closure2"));
++    const Value emission = s("emission", 0.0f);
++    if (emission.IsConstant() && emission.v[0] == 0.0f) {
++      _graph->connect(mix->output("Closure"), input);
++    }
++    else {
++      EmissionNode *const glow = Create<EmissionNode>();
++      Set(glow, "Color", c("emission_color"));
++      Set(glow, "Strength", emission);
++      AddClosureNode *const add = Create<AddClosureNode>();
++      _graph->connect(mix->output("Closure"), add->input("Closure1"));
++      _graph->connect(glow->output("Emission"), add->input("Closure2"));
++      _graph->connect(add->output("Closure"), input);
++    }
++    return true;
++  }
++
+   _graph->connect(bsdf->output("BSDF"), input);
+   return true;
+ }
+@@ -2336,6 +2401,7 @@
+   const auto c = [&](const char *name) { return In(node, name, 3, white); };
+ 
+   PrincipledBsdfNode *const bsdf = Create<PrincipledBsdfNode>();
++  bsdf->set_schlick_fresnel(true); /* As Karma XPU, see StandardSurface. */
+   const Value transmission = s("transmission_weight", 0.0f);
+   const Value subsurface = s("subsurface_weight", 0.0f);
+   const Value depth = s("transmission_depth", 0.0f);
+@@ -2407,6 +2473,7 @@
+   const auto s = [&](const char *name, const float d) { return In(node, name, 1, Const(d)); };
+ 
+   PrincipledBsdfNode *const bsdf = Create<PrincipledBsdfNode>();
++  bsdf->set_schlick_fresnel(true); /* As Karma XPU, see StandardSurface. */
+   Set(bsdf, "Base Color", In(node, "base_color", 3, white));
+   Set(bsdf, "Metallic", s("metallic", 1.0f));
+   Set(bsdf, "Roughness", s("roughness", 1.0f));
+@@ -2443,6 +2510,7 @@
+   const auto s = [&](const char *name, const float d) { return In(node, name, 1, Const(d)); };
+ 
+   PrincipledBsdfNode *const bsdf = Create<PrincipledBsdfNode>();
++  bsdf->set_schlick_fresnel(true); /* As Karma XPU, see StandardSurface. */
+   Set(bsdf, "Base Color", In(node, "diffuseColor", 3, Const(0.18f)));
+   Set(bsdf, "Metallic", s("metallic", 0.0f));
+   Set(bsdf, "Roughness", s("roughness", 0.5f));
+@@ -2462,6 +2530,7 @@
+   const auto s = [&](const char *name, const float d) { return In(node, name, 1, Const(d)); };
+ 
+   PrincipledBsdfNode *const bsdf = Create<PrincipledBsdfNode>();
++  bsdf->set_schlick_fresnel(true); /* As Karma XPU, see StandardSurface. */
+   Set(bsdf, "Base Color", In(node, "baseColor", 3, Const(0.16f)));
+   Set(bsdf, "Metallic", s("metallic", 0.0f));
+   Set(bsdf, "Roughness", s("roughness", 0.5f));
+diff --git a/src/hydra/session.cpp b/src/hydra/session.cpp
+--- a/src/hydra/session.cpp
++++ b/src/hydra/session.cpp
+@@ -160,7 +160,26 @@
+     bsdf->set_roughness(0.7f);
+     bsdf->set_specular_ior_level(0.375f);
+     bsdf->set_ior(1.5f);
+-    graph->connect(scale->output("Vector"), bsdf->input("Base Color"));
++    bsdf->set_schlick_fresnel(true);
++    /* Karma's default material loses diffuse toward grazing angles faster than the layering of
++     * Cycles' Principled BSDF does (a floor seen at a low angle was 18% brighter): the base color
++     * is scaled by 1 - a * facing^p, facing = 1 - |N.I|, fitted to Karma XPU. */
++    LayerWeightNode *facing = graph->create_node<LayerWeightNode>();
++    facing->set_blend(0.5f);
++    MathNode *falloff = graph->create_node<MathNode>();
++    falloff->set_math_type(NODE_MATH_POWER);
++    falloff->set_value2(2.1f);
++    graph->connect(facing->output("Facing"), falloff->input("Value1"));
++    MathNode *keep = graph->create_node<MathNode>();
++    keep->set_math_type(NODE_MATH_MULTIPLY_ADD);
++    keep->set_value2(-0.19f);
++    keep->set_value3(1.0f);
++    graph->connect(falloff->output("Value"), keep->input("Value1"));
++    VectorMathNode *faded = graph->create_node<VectorMathNode>();
++    faded->set_math_type(NODE_VECTOR_MATH_SCALE);
++    graph->connect(scale->output("Vector"), faded->input("Vector1"));
++    graph->connect(keep->output("Value"), faded->input("Scale"));
++    graph->connect(faded->output("Vector"), bsdf->input("Base Color"));
+     graph->connect(bsdf->output("BSDF"), graph->output()->input("Surface"));
+ 
+     // Create the instanceId AOV output
+diff --git a/src/kernel/svm/closure.h b/src/kernel/svm/closure.h
+--- a/src/kernel/svm/closure.h
++++ b/src/kernel/svm/closure.h
+@@ -398,7 +398,8 @@
+ 
+           fresnel->f0 = f0 * specular_tint;
+           fresnel->f90 = white;
+-          fresnel->exponent = -eta;
++          /* A negative exponent is the exact dielectric Fresnel, 5 is Schlick's. */
++          fresnel->exponent = data.schlick_fresnel ? 5.0f : -eta;
+           fresnel->tint = {white, black};
+           fresnel->thin_film = {thinfilm_thickness, thinfilm_ior};
+ 
+diff --git a/src/kernel/svm/node_types.h b/src/kernel/svm/node_types.h
+--- a/src/kernel/svm/node_types.h
++++ b/src/kernel/svm/node_types.h
+@@ -1181,6 +1181,8 @@
+   SVMStackOffset coat_normal_offset;
+   /* Sheen: 0 microfiber (Zeltner), 1 Conty-Kulla as in MaterialX standard_surface. */
+   uint8_t sheen_charlie;
++  /* Dielectric specular Fresnel: 0 exact, 1 Schlick from F0 (Karma XPU's dielectric). */
++  uint8_t schlick_fresnel;
+   /* Specular. */
+   SVMInputFloat3 specular_tint;
+   SVMInputFloat specular_ior_level;
+diff --git a/src/scene/integrator.cpp b/src/scene/integrator.cpp
+--- a/src/scene/integrator.cpp
++++ b/src/scene/integrator.cpp
+@@ -54,12 +54,14 @@
+   NodeType *type = NodeType::add("integrator", create);
+ 
+   SOCKET_INT(min_bounce, "Min Bounce", 0);
+-  SOCKET_INT(max_bounce, "Max Bounce", 7);
++  /* Karma's ray limits (diffuse 1, reflection 4, refraction 4, volume 0), so that scenes light
++   * as in Karma: an interior with Blender's 7 diffuse bounces was 70% brighter. */
++  SOCKET_INT(max_bounce, "Max Bounce", 12);
+ 
+-  SOCKET_INT(max_diffuse_bounce, "Max Diffuse Bounce", 7);
+-  SOCKET_INT(max_glossy_bounce, "Max Glossy Bounce", 7);
+-  SOCKET_INT(max_transmission_bounce, "Max Transmission Bounce", 7);
+-  SOCKET_INT(max_volume_bounce, "Max Volume Bounce", 7);
++  SOCKET_INT(max_diffuse_bounce, "Max Diffuse Bounce", 1);
++  SOCKET_INT(max_glossy_bounce, "Max Glossy Bounce", 4);
++  SOCKET_INT(max_transmission_bounce, "Max Transmission Bounce", 4);
++  SOCKET_INT(max_volume_bounce, "Max Volume Bounce", 0);
+ 
+   SOCKET_INT(transparent_min_bounce, "Transparent Min Bounce", 0);
+   SOCKET_INT(transparent_max_bounce, "Transparent Max Bounce", 7);
+diff --git a/src/scene/shader_nodes.cpp b/src/scene/shader_nodes.cpp
+--- a/src/scene/shader_nodes.cpp
++++ b/src/scene/shader_nodes.cpp
+@@ -2697,6 +2697,8 @@
+               "Sheen Distribution",
+               sheen_distribution_enum,
+               CLOSURE_BSDF_SHEEN_ID);
++  /* Schlick's Fresnel for the dielectric specular, as Karma XPU renders MaterialX. */
++  SOCKET_BOOLEAN(schlick_fresnel, "Schlick Fresnel", false);
+ 
+   SOCKET_IN_COLOR(base_color, "Base Color", make_float3(0.8f, 0.8f, 0.8f))
+   SOCKET_IN_FLOAT(metallic, "Metallic", 0.0f);
+@@ -2917,6 +2919,7 @@
+           .tangent_offset = tangent_offset,
+           .coat_normal_offset = compiler.input_link("Coat Normal"),
+           .sheen_charlie = uint8_t(sheen_distribution == CLOSURE_BSDF_SHEEN_CHARLIE_ID),
++          .schlick_fresnel = uint8_t(schlick_fresnel),
+           /* Specular. */
+           .specular_tint = compiler.input_float3("Specular Tint"),
+           .specular_ior_level = compiler.input_float("Specular IOR Level"),
+diff --git a/src/scene/shader_nodes.h b/src/scene/shader_nodes.h
+--- a/src/scene/shader_nodes.h
++++ b/src/scene/shader_nodes.h
+@@ -564,6 +564,7 @@
+   NODE_SOCKET_API(float, diffuse_roughness)
+   NODE_SOCKET_API(ClosureType, subsurface_method)
+   NODE_SOCKET_API(ClosureType, sheen_distribution)
++  NODE_SOCKET_API(bool, schlick_fresnel)
+   NODE_SOCKET_API(float, subsurface_weight)
+   NODE_SOCKET_API(float3, subsurface_radius)
+   NODE_SOCKET_API(float, subsurface_scale)

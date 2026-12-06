@@ -1,0 +1,179 @@
+Summary: Adds film settings: exposure, pixel filter, mist and transparent background.
+hydra: film settings
+
+Adds cycles:film:exposure, filter_type, filter_width, mist_start, mist_depth, mist_falloff,
+pass_alpha_threshold, transparent, transparent_glass and transparent_roughness_threshold.
+
+diff --git a/src/hydra/render_delegate.cpp b/src/hydra/render_delegate.cpp
+index 96a2185ac..03e13b977 100644
+--- a/src/hydra/render_delegate.cpp
++++ b/src/hydra/render_delegate.cpp
+@@ -17,7 +17,10 @@
+ #include "hydra/render_pass.h"
+ #include "hydra/session.h"
+ #include "hydra/volume.h"
++#include "scene/background.h"
++#include "scene/film.h"
+ #include "scene/integrator.h"
++#include "scene/light.h"
+ #include "scene/scene.h"
+ #include "session/session.h"
+ 
+@@ -39,6 +42,31 @@ TF_DEFINE_PRIVATE_TOKENS(_tokens,
+ 
+ namespace {
+ 
++// Film sockets that are settings, the others are set from the AOVs
++const char *const kFilmSockets[] = {
++    "exposure",
++    "filter_type",
++    "filter_width",
++    "mist_start",
++    "mist_depth",
++    "mist_falloff",
++    "pass_alpha_threshold",
++};
++
++const SocketType *FindFilmSocket(const Scene *scene, const std::string &key)
++{
++  static const std::string prefix = "cycles:film:";
++  if (key.rfind(prefix, 0) != 0) {
++    return nullptr;
++  }
++  for (const char *name : kFilmSockets) {
++    if (key.compare(prefix.size(), std::string::npos, name) == 0) {
++      return scene->film->type->find_input(ustring(name));
++    }
++  }
++  return nullptr;
++}
++
+ const TfTokenVector kSupportedRPrimTypes = {
+     HdPrimTypeTokens->basisCurves,
+     HdPrimTypeTokens->mesh,
+@@ -453,6 +481,22 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
+       GetRenderSetting(HdCyclesRenderSettingsTokens->threads),
+   });
+ 
++  for (const char *name : kFilmSockets) {
++    const SocketType *socket = scene->film->type->find_input(ustring(name));
++    descriptors.push_back({socket->ui_name.string(),
++                           TfToken(std::string("cycles:film:") + name),
++                           GetNodeValue(scene->film, *socket)});
++  }
++  descriptors.push_back({"Transparent Background",
++                         HdCyclesRenderSettingsTokens->filmTransparent,
++                         VtValue(false)});
++  descriptors.push_back({"Transparent Glass",
++                         HdCyclesRenderSettingsTokens->filmTransparentGlass,
++                         VtValue(false)});
++  descriptors.push_back({"Transparent Roughness Threshold",
++                         HdCyclesRenderSettingsTokens->filmTransparentRoughness,
++                         VtValue(0.0f)});
++
+   for (const SocketType &socket : scene->integrator->type->inputs) {
+     descriptors.push_back({socket.ui_name.string(),
+                            TfToken("cycles:integrator:" + socket.name.string()),
+@@ -549,6 +593,24 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
+         _renderParam->deformationBlur);
+     ++_settingsVersion;
+   }
++  else if (key == HdCyclesRenderSettingsTokens->filmTransparent) {
++    _renderParam->filmTransparent = VtValue::Cast<bool>(value).GetWithDefault(
++        _renderParam->filmTransparent);
++    // The background is updated along with the lights
++    scene->light_manager->tag_update(scene, LightManager::LIGHT_MODIFIED);
++    ++_settingsVersion;
++  }
++  else if (key == HdCyclesRenderSettingsTokens->filmTransparentGlass) {
++    scene->background->set_transparent_glass(VtValue::Cast<bool>(value).GetWithDefault(false));
++    scene->background->tag_update(scene);
++    ++_settingsVersion;
++  }
++  else if (key == HdCyclesRenderSettingsTokens->filmTransparentRoughness) {
++    scene->background->set_transparent_roughness_threshold(
++        VtValue::Cast<float>(value).GetWithDefault(0.0f));
++    scene->background->tag_update(scene);
++    ++_settingsVersion;
++  }
+   else if (key == HdCyclesRenderSettingsTokens->houdiniFps) {
+     const double fps = VtValue::Cast<double>(value).GetWithDefault(_renderParam->fps);
+     if (fps > 0.0) {
+@@ -564,6 +626,10 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
+         ++_settingsVersion;
+       }
+     }
++    else if (const SocketType *socket = FindFilmSocket(scene, keyString)) {
++      SetNodeValue(scene->film, *socket, value);
++      ++_settingsVersion;
++    }
+   }
+ }
+ 
+@@ -593,6 +659,15 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
+   if (key == HdCyclesRenderSettingsTokens->deformationBlur) {
+     return VtValue(_renderParam->deformationBlur);
+   }
++  if (key == HdCyclesRenderSettingsTokens->filmTransparent) {
++    return VtValue(_renderParam->filmTransparent);
++  }
++  if (key == HdCyclesRenderSettingsTokens->filmTransparentGlass) {
++    return VtValue(scene->background->get_transparent_glass());
++  }
++  if (key == HdCyclesRenderSettingsTokens->filmTransparentRoughness) {
++    return VtValue(scene->background->get_transparent_roughness_threshold());
++  }
+   if (key == HdCyclesRenderSettingsTokens->samples) {
+     return VtValue(session->params.samples);
+   }
+@@ -607,6 +682,9 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
+       return GetNodeValue(scene->integrator, *socket);
+     }
+   }
++  if (const SocketType *socket = FindFilmSocket(scene, keyString)) {
++    return GetNodeValue(scene->film, *socket);
++  }
+ 
+   return VtValue();
+ }
+diff --git a/src/hydra/render_delegate.h b/src/hydra/render_delegate.h
+index 2cf3e6f51..355cf3217 100644
+--- a/src/hydra/render_delegate.h
++++ b/src/hydra/render_delegate.h
+@@ -25,6 +25,9 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
+     ((sampleOffset, "cycles:sample_offset")) \
+     ((motionSteps, "cycles:motion_steps")) \
+     ((deformationBlur, "cycles:deformation_blur")) \
++    ((filmTransparent, "cycles:film:transparent")) \
++    ((filmTransparentGlass, "cycles:film:transparent_glass")) \
++    ((filmTransparentRoughness, "cycles:film:transparent_roughness_threshold")) \
+     ((houdiniFps, "houdini:fps"))
+ // clang-format on
+ 
+diff --git a/src/hydra/session.cpp b/src/hydra/session.cpp
+index d666c0eae..53b55b76b 100644
+--- a/src/hydra/session.cpp
++++ b/src/hydra/session.cpp
+@@ -237,7 +237,7 @@ void HdCyclesSession::UpdateScene()
+     }
+     else {
+       scene->background->set_shader(background_light->get_shader());
+-      scene->background->set_transparent(false);
++      scene->background->set_transparent(filmTransparent);
+     }
+ 
+     scene->background->tag_update(scene);
+diff --git a/src/hydra/session.h b/src/hydra/session.h
+index aabcebc2a..87af6093b 100644
+--- a/src/hydra/session.h
++++ b/src/hydra/session.h
+@@ -118,6 +118,9 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
+   /* Settings to choose the motion with. */
+   int motionSteps = 3;
+   bool deformationBlur = true;
++
++  /* Dome lights are left out of the alpha */
++  bool filmTransparent = false;
+   /* A volume field was replaced, set until the volumes are synced again. */
+   bool volumeFieldsChanged = false;
+   double fps = 24.0;

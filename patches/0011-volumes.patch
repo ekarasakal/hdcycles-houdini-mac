@@ -1,0 +1,227 @@
+Summary: Renders OpenVDB volumes and VDB sequences, with velocity blur.
+Volumes: use a default volume shader without a material, follow changes of a field's file (VDB sequences), read zero for grids missing from a file, velocity blur from vel/v/velocity, and find terminal outputs regardless of case (outputs:volume and outputs:Volume).
+
+diff --git a/src/hydra/field.cpp b/src/hydra/field.cpp
+index 1310e2563..9a83910b8 100644
+--- a/src/hydra/field.cpp
++++ b/src/hydra/field.cpp
+@@ -34,7 +34,13 @@ class HdCyclesVolumeLoader : public VDBImageLoader {
+       file.setCopyMaxBytes(0);
+ #  endif
+       if (file.open(delay_load)) {
+-        grid = file.readGrid(gridName);
++        if (file.hasGrid(gridName)) {
++          grid = file.readGrid(gridName);
++        }
++        else {
++          LOG_WARNING << "No grid " << gridName << " in " << filePath;
++          grid = ZeroGrid(file);
++        }
+       }
+     }
+     catch (const openvdb::IoError &e) {
+@@ -44,6 +50,27 @@ class HdCyclesVolumeLoader : public VDBImageLoader {
+       LOG_ERROR << "Error loading OpenVDB file: Unknown error";
+     }
+   }
++
++ private:
++  /* Grids often come and go in a simulation. Return one that is zero everywhere then, as Cycles
++   * shows a missing image as 1. It has one voxel, inside the other grids of the file. */
++  static openvdb::FloatGrid::Ptr ZeroGrid(openvdb::io::File &file)
++  {
++    openvdb::FloatGrid::Ptr zero = openvdb::FloatGrid::create(0.0f);
++    openvdb::Coord voxel(0);
++    const openvdb::GridPtrVecPtr grids = file.readAllGridMetadata();
++    for (const openvdb::GridBase::Ptr &other : *grids) {
++      zero->setTransform(other->transform().copy());
++      if (const auto min = other->getMetadata<openvdb::Vec3IMetadata>(
++              openvdb::GridBase::META_FILE_BBOX_MIN))
++      {
++        voxel = openvdb::Coord(min->value());
++        break;
++      }
++    }
++    zero->tree().setValueOn(voxel, 0.0f);
++    return zero;
++  }
+ };
+ #endif
+ 
+@@ -94,6 +121,11 @@ void HdCyclesField::Sync(HdSceneDelegate *sceneDelegate,
+         ImageParams params;
+         params.frame = 0.0f;
+ 
++        /* Volumes are not marked dirty when one of their fields changes. */
++        if (!_handle.empty()) {
++          static_cast<HdCyclesSession *>(renderParam)->volumeFieldsChanged = true;
++        }
++
+         _handle = lock.scene->image_manager->add_image(std::move(loader), params, false);
+       }
+     }
+diff --git a/src/hydra/geometry.inl b/src/hydra/geometry.inl
+index 8a2dca0aa..063481c7d 100644
+--- a/src/hydra/geometry.inl
++++ b/src/hydra/geometry.inl
+@@ -94,7 +94,8 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
+       usedShaders[0] = material->GetCyclesShader();
+     }
+     else {
+-      usedShaders[0] = lock.scene->default_surface;
++      usedShaders[0] = _geom->is_volume() ? lock.scene->default_volume :
++                                            lock.scene->default_surface;
+     }
+ 
+     for (Node *shader : usedShaders) {
+diff --git a/src/hydra/material.cpp b/src/hydra/material.cpp
+index 9b546d027..46c7682d0 100644
+--- a/src/hydra/material.cpp
++++ b/src/hydra/material.cpp
+@@ -826,7 +826,16 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
+       continue;
+     }
+ 
+-    ShaderOutput *const output = outputName ? node->output(outputName) : nullptr;
++    ShaderOutput *output = outputName ? node->output(outputName) : nullptr;
++    if (!output && outputName) {
++      /* USD outputs usually start with a lower case letter. */
++      for (ShaderOutput *out : node->outputs) {
++        if (string_iequals(out->name().string(), outputName)) {
++          output = out;
++          break;
++        }
++      }
++    }
+     if (!output) {
+       TF_WARN("Could not find terminal output '%s.%s'",
+                        upstreamNodePath.GetText(),
+diff --git a/src/hydra/render_pass.cpp b/src/hydra/render_pass.cpp
+index 7e29b4a3e..d8da7c272 100644
+--- a/src/hydra/render_pass.cpp
++++ b/src/hydra/render_pass.cpp
+@@ -9,6 +9,7 @@
+ #include "hydra/render_buffer.h"
+ #include "hydra/render_delegate.h"
+ #include "hydra/session.h"
++#include "hydra/volume.h"
+ 
+ #ifdef WITH_HYDRA_DISPLAY_DRIVER
+ #  include "hydra/display_driver.h"
+@@ -93,6 +94,20 @@ HdCyclesMotion HdCyclesRenderPass::GetMotion(const HdCyclesCamera *camera,
+   return motion;
+ }
+ 
++void HdCyclesRenderPass::SyncVolumes()
++{
++  _renderParam->volumeFieldsChanged = false;
++
++  HdRenderIndex *const index = GetRenderIndex();
++  for (const SdfPath &id : index->GetRprimIds()) {
++    HdRprim *const rprim = const_cast<HdRprim *>(index->GetRprim(id));
++    if (dynamic_cast<HdCyclesVolume *>(rprim)) {
++      HdDirtyBits bits = HdChangeTracker::DirtyVolumeField;
++      rprim->Sync(index->GetSceneDelegateForRprim(id), _renderParam, &bits, HdReprTokens->hull);
++    }
++  }
++}
++
+ void HdCyclesRenderPass::SyncMotion()
+ {
+   HdRenderIndex *const index = GetRenderIndex();
+@@ -100,7 +115,8 @@ void HdCyclesRenderPass::SyncMotion()
+   for (const SdfPath &id : index->GetRprimIds()) {
+     HdRprim *const rprim = const_cast<HdRprim *>(index->GetRprim(id));
+     HdDirtyBits bits = HdChangeTracker::DirtyTransform | HdChangeTracker::DirtyPoints |
+-                       HdChangeTracker::DirtyNormals | HdChangeTracker::DirtyWidths;
++                       HdChangeTracker::DirtyNormals | HdChangeTracker::DirtyWidths |
++                       HdChangeTracker::DirtyVolumeField;
+     rprim->Sync(index->GetSceneDelegateForRprim(id), _renderParam, &bits, HdReprTokens->hull);
+   }
+ }
+@@ -142,6 +158,11 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
+       SyncMotion();
+       scene->mutex.lock();
+     }
++    if (_renderParam->volumeFieldsChanged) {
++      scene->mutex.unlock();
++      SyncVolumes();
++      scene->mutex.lock();
++    }
+ 
+     // Update requested AOV bindings
+     if (_renderParam->GetAovBindings() != aovBindings ||
+diff --git a/src/hydra/render_pass.h b/src/hydra/render_pass.h
+index 2a22da54d..1739b7aad 100644
+--- a/src/hydra/render_pass.h
++++ b/src/hydra/render_pass.h
+@@ -27,6 +27,7 @@ class HdCyclesRenderPass final : public PXR_NS::HdRenderPass {
+   void ResetConverged();
+ 
+   void SyncMotion();
++  void SyncVolumes();
+ 
+   HdCyclesMotion GetMotion(const HdCyclesCamera *camera,
+                            const PXR_NS::HdRenderPassAovBindingVector &aovBindings) const;
+diff --git a/src/hydra/session.h b/src/hydra/session.h
+index 22032ca51..aabcebc2a 100644
+--- a/src/hydra/session.h
++++ b/src/hydra/session.h
+@@ -118,6 +118,8 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
+   /* Settings to choose the motion with. */
+   int motionSteps = 3;
+   bool deformationBlur = true;
++  /* A volume field was replaced, set until the volumes are synced again. */
++  bool volumeFieldsChanged = false;
+   double fps = 24.0;
+ 
+  private:
+diff --git a/src/hydra/volume.cpp b/src/hydra/volume.cpp
+index b451fa3de..5dd16e327 100644
+--- a/src/hydra/volume.cpp
++++ b/src/hydra/volume.cpp
+@@ -6,6 +6,7 @@
+ #include "hydra/volume.h"
+ #include "hydra/field.h"
+ #include "hydra/geometry.inl"
++#include "hydra/session.h"
+ #include "hydra/util.h"
+ #include "scene/volume.h"
+ 
+@@ -38,6 +39,14 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
+   _geom->set_object_space(true);
+ 
+   if (dirtyBits & HdChangeTracker::DirtyVolumeField) {
++    /* Velocity is in units per second, Cycles time covers the shutter. */
++    const HdCyclesSession *const session = static_cast<const HdCyclesSession *>(
++        sceneDelegate->GetRenderIndex().GetRenderDelegate()->GetRenderParam());
++    const HdCyclesMotion &motion = session->motion;
++    _geom->set_velocity_scale((motion.blur && motion.deformation && session->fps > 0.0) ?
++                                  float((motion.close - motion.open) / session->fps) :
++                                  0.0f);
++
+     const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
+     HdVolumeFieldBindingSchema bindings = HdVolumeFieldBindingSchema::GetFromParent(
+         prim.dataSource);
+@@ -54,7 +63,11 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
+       {
+         const ustring name(fieldName.GetString());
+ 
+-        const AttributeStandard std = Attribute::name_volume_standard(name);
++        AttributeStandard std = Attribute::name_volume_standard(name);
++        if (name == "vel" || name == "v") {
++          /* Houdini's names for velocity. */
++          std = ATTR_STD_VOLUME_VELOCITY;
++        }
+ 
+         // Skip attributes that are not needed
+         if ((std != ATTR_STD_NONE && _geom->need_attribute(scene, std)) ||
+@@ -70,6 +83,8 @@ void HdCyclesVolume::Populate(HdSceneDelegate *sceneDelegate, HdDirtyBits dirtyB
+ 
+     _geom->merge_grids(scene);
+ 
++    /* Replacing the grids does not modify any socket, but the mesh depends on them. */
++    _geom->tag_triangles_modified();
+     rebuild = true;
+   }
+ }

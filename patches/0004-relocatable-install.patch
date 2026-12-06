@@ -1,0 +1,53 @@
+Summary: The plugin folder works on its own and can be installed anywhere.
+Make install/houdini self-contained.
+Kernel sources install inside the package; hdCycles.dylib uses a relative rpath
+to the bundled libraries instead of absolute paths into the build tree.
+
+diff --git a/src/CMakeLists.txt b/src/CMakeLists.txt
+index 422aed75b..d3c0f7b89 100644
+--- a/src/CMakeLists.txt
++++ b/src/CMakeLists.txt
+@@ -4,7 +4,12 @@
+ 
+ # Standalone or with Blender
+ if(NOT WITH_BLENDER)
+-  set(CYCLES_INSTALL_PATH ${CMAKE_INSTALL_PREFIX})
++  if(HOUDINI_FOUND)
++    # Keep kernel sources and resources inside the Houdini package so that it is relocatable.
++    set(CYCLES_INSTALL_PATH ${CMAKE_INSTALL_PREFIX}/houdini)
++  else()
++    set(CYCLES_INSTALL_PATH ${CMAKE_INSTALL_PREFIX})
++  endif()
+ else()
+   set(WITH_CYCLES_BLENDER ON)
+   # WINDOWS_PYTHON_DEBUG needs to write into the user addons folder since it will
+diff --git a/src/hydra/CMakeLists.txt b/src/hydra/CMakeLists.txt
+index 6a9e21e0a..29a49d624 100644
+--- a/src/hydra/CMakeLists.txt
++++ b/src/hydra/CMakeLists.txt
+@@ -159,7 +159,7 @@ if(WITH_CYCLES_HYDRA_RENDER_DELEGATE)
+     # Install inside add-on
+     set(CYCLES_HYDRA_INSTALL_PATH ${CYCLES_INSTALL_PATH}/hydra)
+   elseif(HOUDINI_FOUND)
+-    set(CYCLES_HYDRA_INSTALL_PATH ${CYCLES_INSTALL_PATH}/houdini/dso)
++    set(CYCLES_HYDRA_INSTALL_PATH ${CYCLES_INSTALL_PATH}/dso)
+   else()
+     # Install next to cycles executable
+     set(CYCLES_HYDRA_INSTALL_PATH ${CMAKE_INSTALL_PREFIX}/hydra)
+@@ -179,6 +179,16 @@ if(WITH_CYCLES_HYDRA_RENDER_DELEGATE)
+     RUNTIME_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+     LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+ 
++  if(APPLE AND HOUDINI_FOUND)
++    # The target file is installed as is, so link with the install rpath right away: bundled
++    # libraries relative to houdini/dso/usd, then the Houdini and Python frameworks.
++    set_target_properties(${HdCyclesPluginName}
++      PROPERTIES
++      BUILD_WITH_INSTALL_RPATH ON
++      INSTALL_RPATH
++      "@loader_path/../../lib;${HOUDINI_ROOT}/Frameworks/Houdini.framework/Libraries;${HOUDINI_ROOT}/Frameworks/Python.framework/Versions/Current/lib")
++  endif()
++
+   set(PLUG_INFO_ROOT "..")
+ 
+   if(WITH_CYCLES_BLENDER)

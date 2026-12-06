@@ -1,0 +1,979 @@
+Summary: Karma Material Builder materials render in Cycles: hair/fur, volume and pyro shaders, ramps, hex tiling, AO, curvature, rounded edge, ray switch and melanin.
+hydra: convert Karma (kma_*) and Houdini MaterialX nodes.
+
+Materials made with Houdini's Karma Material Builder export outputs:kma:surface and
+outputs:kma:volume with kma_* and Houdini ND_ nodes that Cycles did not know.
+
+- kma_hair and kma_fur become a Principled Hair BSDF (Chiang, melanin), with the diffuse and
+  base weight mixes.
+- kma_volume becomes Volume Coefficients (scatter, absorption, emission, anisotropy, the
+  secondary lobe mix). kma_pyroshader arrives flattened, so it works through its parts.
+- kma_ramp_* and kma_rampconst_* are baked into a 256 entry RGB curve with their basis
+  (constant, linear, monotone cubic, catmull-rom); ND_curveadjust_float the same way.
+- kma_color_hextiling and ND_hextiledimage_color3 use hex tiling with random rotation and scale.
+- kma_ao, kma_curvature, kma_roundededge (Bevel), kma_rayswitch_float (Light Path),
+  kma_melanin and kma_voronoinoise* map to their Cycles nodes.
+- Any other MaterialX node with a nodegraph implementation (the Houdini ramps
+  ND_huniformramp_*, ND_hinvlinear_float and friends) is expanded from Houdini's MaterialX
+  libraries ($HFS/houdini/materialx) into its inner nodes.
+- A material may have only a volume terminal.
+- HDCYCLES_DUMP_GRAPHS=<folder> writes each converted shader graph as a .dot file.
+
+The CMake fix adds the right MaterialX core library to USD_LIBRARIES.
+diff --git a/src/cmake/Modules/FindUSDHoudini.cmake b/src/cmake/Modules/FindUSDHoudini.cmake
+--- a/src/cmake/Modules/FindUSDHoudini.cmake
++++ b/src/cmake/Modules/FindUSDHoudini.cmake
+@@ -204,7 +204,7 @@
+   if(_materialx_core_library AND _materialx_format_library AND _materialx_render_library AND 
+     _materialx_genglsl_library AND _materialx_genmsl_library)
+     list(APPEND USD_LIBRARIES
+-      ${_materialx_library}
++      ${_materialx_core_library}
+       ${_materialx_format_library}
+       ${_materialx_render_library}
+       ${_materialx_genglsl_library}
+diff --git a/src/hydra/materialx.cpp b/src/hydra/materialx.cpp
+--- a/src/hydra/materialx.cpp
++++ b/src/hydra/materialx.cpp
+@@ -10,17 +10,27 @@
+ #include "util/log.h"
+ #include "util/path.h"
+ 
++#include <MaterialXCore/Document.h>
++#include <MaterialXFormat/Util.h>
++
+ #include <pxr/base/gf/vec2f.h>
+ #include <pxr/base/gf/vec3f.h>
+ #include <pxr/base/gf/vec4f.h>
+ #include <pxr/imaging/hd/materialConnectionSchema.h>
+ #include <pxr/imaging/hd/materialNodeParameterSchema.h>
+ #include <pxr/imaging/hd/materialNodeSchema.h>
++#include <pxr/imaging/hd/retainedDataSource.h>
+ #include <pxr/usd/sdf/assetPath.h>
+ #include <pxr/usd/sdr/registry.h>
+ 
++#include <dlfcn.h>
++
++#include <cctype>
++#include <cstring>
++
+ #include <cmath>
+ #include <functional>
++#include <mutex>
+ #include <map>
+ #include <set>
+ 
+@@ -118,6 +128,159 @@
+   return 0;
+ }
+ 
++namespace mx = MaterialX;
++
++/* MaterialX's libraries (stdlib, pbrlib and Houdini's own), for the node graphs that implement
++ * nodes such as Houdini's ramps. Loaded once from Houdini's houdini/materialx folder. */
++mx::DocumentPtr MaterialXLibrary()
++{
++  static mx::DocumentPtr library;
++  static std::once_flag once;
++  std::call_once(once, [] {
++    mx::FileSearchPath search;
++    if (const char *hfs = getenv("HFS")) {
++      search.append(mx::FilePath(std::string(hfs) + "/houdini/materialx"));
++    }
++    /* The folder next to Houdini's MaterialX library: .../Libraries/../Resources. */
++    Dl_info info;
++    if (dladdr(reinterpret_cast<const void *>(&mx::createDocument), &info) && info.dli_fname) {
++      const std::string lib = path_dirname(info.dli_fname);
++      search.append(mx::FilePath(path_join(path_dirname(lib), "Resources/houdini/materialx")));
++    }
++    try {
++      mx::DocumentPtr doc = mx::createDocument();
++      mx::loadLibraries({mx::FilePath("libraries")}, search, doc);
++      if (!doc->getNodeDefs().empty()) {
++        library = doc;
++      }
++    }
++    catch (const std::exception &e) {
++      LOG_WARNING << "Could not load the MaterialX libraries: " << e.what();
++    }
++    if (!library) {
++      LOG_WARNING << "MaterialX libraries not found in " << search.asString()
++                  << ", nodes implemented as node graphs are not converted";
++    }
++  });
++  return library;
++}
++
++VtValue MaterialXToVt(const mx::ValuePtr &value)
++{
++  if (!value) {
++    return VtValue();
++  }
++  if (value->isA<float>()) {
++    return VtValue(value->asA<float>());
++  }
++  if (value->isA<int>()) {
++    return VtValue(value->asA<int>());
++  }
++  if (value->isA<bool>()) {
++    return VtValue(value->asA<bool>());
++  }
++  if (value->isA<mx::Color3>()) {
++    const mx::Color3 c = value->asA<mx::Color3>();
++    return VtValue(GfVec3f(c[0], c[1], c[2]));
++  }
++  if (value->isA<mx::Color4>()) {
++    const mx::Color4 c = value->asA<mx::Color4>();
++    return VtValue(GfVec4f(c[0], c[1], c[2], c[3]));
++  }
++  if (value->isA<mx::Vector2>()) {
++    const mx::Vector2 v = value->asA<mx::Vector2>();
++    return VtValue(GfVec2f(v[0], v[1]));
++  }
++  if (value->isA<mx::Vector3>()) {
++    const mx::Vector3 v = value->asA<mx::Vector3>();
++    return VtValue(GfVec3f(v[0], v[1], v[2]));
++  }
++  if (value->isA<mx::Vector4>()) {
++    const mx::Vector4 v = value->asA<mx::Vector4>();
++    return VtValue(GfVec4f(v[0], v[1], v[2], v[3]));
++  }
++  if (value->isA<std::string>()) {
++    return VtValue(value->asA<std::string>());
++  }
++  return VtValue();
++}
++
++/* A Houdini ramp: the keys, their values and the basis of the segment that starts at each. */
++struct RampCurve {
++  std::vector<float> keys;
++  std::vector<float3> values;
++  std::vector<std::string> basis;
++
++  float3 Evaluate(float t) const;
++};
++
++float3 RampCurve::Evaluate(const float t) const
++{
++  const size_t count = keys.size();
++  if (count == 0) {
++    return zero_float3();
++  }
++  if (count == 1 || t <= keys[0]) {
++    return values[0];
++  }
++  if (t >= keys[count - 1]) {
++    return values[count - 1];
++  }
++  size_t i = 0;
++  while (i + 2 < count && t >= keys[i + 1]) {
++    ++i;
++  }
++  const float k1 = keys[i];
++  const float k2 = keys[i + 1];
++  const float width = k2 - k1;
++  const float u = (width > 0.0f) ? (t - k1) / width : 0.0f;
++  const std::string &b = (i < basis.size()) ? basis[i] : std::string("linear");
++  const float3 p1 = values[i];
++  const float3 p2 = values[i + 1];
++  if (b == "constant") {
++    return p1;
++  }
++  if (b == "linear" || width <= 0.0f) {
++    return p1 + (p2 - p1) * u;
++  }
++  /* Cubic segments: Hermite with tangents in value per key distance. */
++  const auto slope = [&](const size_t a) {
++    return (keys[a + 1] > keys[a]) ? (values[a + 1] - values[a]) / (keys[a + 1] - keys[a]) :
++                                     zero_float3();
++  };
++  float3 m1, m2;
++  if (b == "monotonecubic") {
++    const auto tangent = [&](const size_t k) {
++      if (k == 0) {
++        return slope(0);
++      }
++      if (k + 1 >= count) {
++        return slope(count - 2);
++      }
++      const float3 d0 = slope(k - 1);
++      const float3 d1 = slope(k);
++      float3 m;
++      for (int c = 0; c < 3; ++c) {
++        const float a = d0[c];
++        const float b = d1[c];
++        m[c] = (a * b <= 0.0f) ? 0.0f : 2.0f * a * b / (a + b);
++      }
++      return m;
++    };
++    m1 = tangent(i);
++    m2 = tangent(i + 1);
++  }
++  else {
++    /* catmull-rom, and also bezier, bspline and hermite, which are rare in shaders. */
++    m1 = (i > 0) ? (p2 - values[i - 1]) / (k2 - keys[i - 1]) : slope(i);
++    m2 = (i + 2 < count) ? (values[i + 2] - p1) / (keys[i + 2] - k1) : slope(i);
++  }
++  const float u2 = u * u;
++  const float u3 = u2 * u;
++  return p1 * (2.0f * u3 - 3.0f * u2 + 1.0f) + m1 * (width * (u3 - 2.0f * u2 + u)) +
++         p2 * (-2.0f * u3 + 3.0f * u2) + m2 * (width * (u3 - u2));
++}
++
+ class Converter {
+  public:
+   Converter(HdMaterialNetworkSchema network, ShaderGraph *graph, const SdfPath &id)
+@@ -127,6 +290,7 @@
+ 
+   bool Surface(const TfToken &node, ShaderInput *input);
+   bool Displacement(const TfToken &node, ShaderInput *input);
++  bool Volume(const TfToken &node, ShaderInput *input);
+ 
+   /* Volume closure of the surface, if any. */
+   ShaderOutput *volume = nullptr;
+@@ -192,6 +356,23 @@
+   Value Ramp(const NodeInfo &node);
+   Value NormalMap(const NodeInfo &node);
+   Value Bump(const Value &height, const Value &scale, const Value *normal);
++  bool Expand(const NodeInfo &node, const TfToken &output, Value *result);
++  bool RampData(const NodeInfo &node, const std::string &prefix, RampCurve *ramp);
++  Value BakeRamp(const RampCurve &ramp, const Value &t, int n);
++  Value CurveAdjust(const NodeInfo &node, int n);
++  Value HexTile(const Value &coord,
++                const Value &rotation,
++                const Value &rotationRange,
++                const Value &scale,
++                const Value &scaleRange,
++                const Value &offset,
++                const Value &offsetRange,
++                const Value &falloff,
++                const Value &falloffContrast,
++                const Value &luma,
++                float weightExponent,
++                const std::function<Value(const Value &)> &sample);
++  bool Hair(const NodeInfo &node, ShaderInput *input);
+ 
+   bool StandardSurface(const NodeInfo &node, ShaderInput *input);
+   bool OpenPbr(const NodeInfo &node, ShaderInput *input);
+@@ -211,6 +392,8 @@
+   SdfPath _id;
+   std::map<std::pair<TfToken, TfToken>, Value> _values;
+   std::map<ShaderOutput *, SeparateXYZNode *> _separate;
++  /* Nodes of node graphs that implement other nodes, see Expand(). */
++  std::map<TfToken, HdContainerDataSourceHandle> _inlined;
+   std::set<std::pair<TfToken, TfToken>> _active;
+   int _surfaceDepth = 0;
+ };
+@@ -221,7 +404,9 @@
+ {
+   NodeInfo info;
+   info.name = node;
+-  info.schema = _nodes.Get(node);
++  const auto inlined = _inlined.find(node);
++  info.schema = (inlined != _inlined.end()) ? HdMaterialNodeSchema(inlined->second) :
++                                              _nodes.Get(node);
+   if (!info.schema) {
+     return info;
+   }
+@@ -232,7 +417,32 @@
+   if (info.sdr) {
+     info.family = info.sdr->GetFamily().GetString();
+   }
+-  else if (TfStringStartsWith(info.id, "ND_")) {
++  if (info.family.empty() && TfStringStartsWith(info.id, "kma_")) {
++    /* Karma's nodes: kma_<name>[_<type>][_<version>]. */
++    std::string name = info.id;
++    if (name.size() > 2 && name[name.size() - 2] == '_' && std::isdigit(name.back())) {
++      name = name.substr(0, name.size() - 2);
++    }
++    static const std::pair<const char *, int> types[] = {{"_color4", 4},
++                                                         {"_color", 3},
++                                                         {"_float", 1},
++                                                         {"_vector4", 4},
++                                                         {"_vector2", 2},
++                                                         {"_vector", 3}};
++    for (const auto &type : types) {
++      if (TfStringEndsWith(name, type.first)) {
++        name = name.substr(0, name.size() - strlen(type.first));
++        info.n = type.second;
++        break;
++      }
++    }
++    info.family = name;
++    if (name == "kma_roundededge" || name == "kma_melanin" || name == "kma_color_hextiling") {
++      info.n = (name == "kma_color_hextiling") ? 4 : 3;
++    }
++    return info;
++  }
++  if (!info.sdr && TfStringStartsWith(info.id, "ND_")) {
+     const size_t end = info.id.find('_', 3);
+     info.family = info.id.substr(3, end == std::string::npos ? end : end - 3);
+   }
+@@ -875,6 +1085,344 @@
+   return Output(map->output("Normal"), 3);
+ }
+ 
++/* Nodes implemented by a MaterialX node graph (Houdini's ramps, kma_camerafalloff and so on): the
++ * graph's nodes are added to the network under the node's name and evaluated like the others. */
++bool Converter::Expand(const NodeInfo &node, const TfToken &output, Value *result)
++{
++  const mx::DocumentPtr library = MaterialXLibrary();
++  if (!library || node.id.empty()) {
++    return false;
++  }
++  const mx::NodeDefPtr def = library->getNodeDef(node.id);
++  if (!def) {
++    return false;
++  }
++  mx::NodeGraphPtr graph;
++  for (const mx::InterfaceElementPtr &impl : library->getMatchingImplementations(def->getName())) {
++    if ((graph = impl->asA<mx::NodeGraph>())) {
++      break;
++    }
++  }
++  if (!graph) {
++    return false;
++  }
++
++  const std::string prefix = node.name.GetString() + "/";
++  const auto connection = [](const TfToken &upstream, const TfToken &out) {
++    const HdDataSourceBaseHandle c = HdMaterialConnectionSchema::Builder()
++                                         .SetUpstreamNodePath(
++                                             HdRetainedTypedSampledDataSource<TfToken>::New(upstream))
++                                         .SetUpstreamNodeOutputName(
++                                             HdRetainedTypedSampledDataSource<TfToken>::New(out))
++                                         .Build();
++    return HdRetainedSmallVectorDataSource::New(1, &c);
++  };
++  const auto parameter = [](const VtValue &value) {
++    return HdMaterialNodeParameterSchema::Builder()
++        .SetValue(HdRetainedSampledDataSource::New(value))
++        .Build();
++  };
++
++  for (const mx::NodePtr &inner : graph->getNodes()) {
++    const mx::NodeDefPtr innerDef = inner->getNodeDef();
++    if (!innerDef) {
++      LOG_WARNING << "MaterialX: no definition of " << inner->getCategory() << " in "
++                  << def->getName();
++      return false;
++    }
++    TfTokenVector paramNames, connectionNames;
++    std::vector<HdDataSourceBaseHandle> params, connections;
++    for (const mx::InputPtr &in : inner->getInputs()) {
++      const TfToken name(in->getName());
++      const std::string &iface = in->getInterfaceName();
++      if (!iface.empty()) {
++        HdMaterialConnectionSchema outer = Connection(node, iface.c_str());
++        if (outer.GetUpstreamNodePath()) {
++          connectionNames.push_back(name);
++          const HdDataSourceBaseHandle c = outer.GetContainer();
++          connections.push_back(HdRetainedSmallVectorDataSource::New(1, &c));
++          continue;
++        }
++        /* Keeps the color space of a file. */
++        if (node.schema) {
++          HdMaterialNodeParameterSchema p = node.schema.GetParameters().Get(TfToken(iface));
++          if (p && p.GetValue()) {
++            paramNames.push_back(name);
++            params.push_back(p.GetContainer());
++            continue;
++          }
++        }
++        VtValue value = Parameter(node, iface.c_str());
++        if (value.IsEmpty()) {
++          if (const mx::InputPtr defInput = def->getActiveInput(iface)) {
++            value = MaterialXToVt(defInput->getValue());
++          }
++        }
++        if (!value.IsEmpty()) {
++          paramNames.push_back(name);
++          params.push_back(parameter(value));
++        }
++        continue;
++      }
++      if (!in->getNodeName().empty()) {
++        const std::string &out = in->getOutputString();
++        connectionNames.push_back(name);
++        connections.push_back(connection(TfToken(prefix + in->getNodeName()),
++                                         TfToken(out.empty() ? "out" : out)));
++        continue;
++      }
++      const VtValue value = MaterialXToVt(in->getValue());
++      if (!value.IsEmpty()) {
++        paramNames.push_back(name);
++        params.push_back(parameter(value));
++      }
++    }
++    _inlined[TfToken(prefix + inner->getName())] =
++        HdMaterialNodeSchema::Builder()
++            .SetParameters(
++                HdRetainedContainerDataSource::New(paramNames.size(), paramNames.data(), params.data()))
++            .SetInputConnections(HdRetainedContainerDataSource::New(
++                connectionNames.size(), connectionNames.data(), connections.data()))
++            .SetNodeIdentifier(
++                HdRetainedTypedSampledDataSource<TfToken>::New(TfToken(innerDef->getName())))
++            .Build();
++  }
++
++  mx::OutputPtr out = graph->getOutput(output.GetString());
++  if (!out && !graph->getOutputs().empty()) {
++    out = graph->getOutputs().front();
++  }
++  if (!out) {
++    return false;
++  }
++  if (!out->getInterfaceName().empty()) {
++    *result = In(node, out->getInterfaceName().c_str(), node.n);
++    return true;
++  }
++  if (out->getNodeName().empty()) {
++    return false;
++  }
++  const std::string &upstreamOutput = out->getOutputString();
++  *result = Resize(Eval(TfToken(prefix + out->getNodeName()),
++                        TfToken(upstreamOutput.empty() ? "out" : upstreamOutput)),
++                   node.n);
++  return true;
++}
++
++bool Converter::RampData(const NodeInfo &node, const std::string &prefix, RampCurve *ramp)
++{
++  const VtValue keys = Parameter(node, (prefix + "keys").c_str());
++  const VtValue values = Parameter(node, (prefix + "values").c_str());
++  const VtValue basis = Parameter(node, (prefix + "basis").c_str());
++  if (!keys.IsHolding<VtFloatArray>()) {
++    return false;
++  }
++  for (const float key : keys.UncheckedGet<VtFloatArray>()) {
++    ramp->keys.push_back(key);
++  }
++  if (values.IsHolding<VtVec3fArray>()) {
++    for (const GfVec3f &v : values.UncheckedGet<VtVec3fArray>()) {
++      ramp->values.push_back(make_float3(v[0], v[1], v[2]));
++    }
++  }
++  else if (values.IsHolding<VtFloatArray>()) {
++    for (const float v : values.UncheckedGet<VtFloatArray>()) {
++      ramp->values.push_back(make_float3(v, v, v));
++    }
++  }
++  if (basis.IsHolding<VtTokenArray>()) {
++    for (const TfToken &b : basis.UncheckedGet<VtTokenArray>()) {
++      ramp->basis.push_back(b.GetString());
++    }
++  }
++  else if (basis.IsHolding<VtStringArray>()) {
++    for (const std::string &b : basis.UncheckedGet<VtStringArray>()) {
++      ramp->basis.push_back(b);
++    }
++  }
++  const size_t count = std::min(ramp->keys.size(), ramp->values.size());
++  if (count == 0) {
++    return false;
++  }
++  ramp->keys.resize(count);
++  ramp->values.resize(count);
++  /* Keys in order, with their values and bases. */
++  std::vector<size_t> order(count);
++  for (size_t i = 0; i < count; ++i) {
++    order[i] = i;
++  }
++  std::stable_sort(order.begin(), order.end(), [&](const size_t a, const size_t b) {
++    return ramp->keys[a] < ramp->keys[b];
++  });
++  RampCurve sorted;
++  for (const size_t i : order) {
++    sorted.keys.push_back(ramp->keys[i]);
++    sorted.values.push_back(ramp->values[i]);
++    sorted.basis.push_back(i < ramp->basis.size() ? ramp->basis[i] : std::string("linear"));
++  }
++  *ramp = std::move(sorted);
++  return true;
++}
++
++/* A ramp of t in [0, 1], baked into a lookup table. */
++Value Converter::BakeRamp(const RampCurve &ramp, const Value &t, const int n)
++{
++  RGBRampNode *const node = Create<RGBRampNode>();
++  array<packed_float3> table;
++  array<float> alpha;
++  table.resize(RAMP_TABLE_SIZE);
++  alpha.resize(RAMP_TABLE_SIZE);
++  for (int i = 0; i < RAMP_TABLE_SIZE; ++i) {
++    const float3 v = ramp.Evaluate(float(i) / float(RAMP_TABLE_SIZE - 1));
++    table[i] = v;
++    alpha[i] = 1.0f;
++  }
++  node->set_ramp(table);
++  node->set_ramp_alpha(alpha);
++  node->set_interpolate(true);
++  Set(node, "Fac", Clamp(t, Const(0.0f), Const(1.0f)));
++  return Resize(Output(node->output("Color"), 3), n);
++}
++
++/* curveadjust: the input remapped through a smooth curve of (x, y) knots. */
++Value Converter::CurveAdjust(const NodeInfo &node, const int n)
++{
++  const VtValue knots = Parameter(node, "knots");
++  RampCurve ramp;
++  if (knots.IsHolding<VtVec2fArray>()) {
++    for (const GfVec2f &k : knots.UncheckedGet<VtVec2fArray>()) {
++      ramp.keys.push_back(k[0]);
++      ramp.values.push_back(make_float3(k[1], k[1], k[1]));
++      ramp.basis.push_back("catmull-rom");
++    }
++  }
++  const Value in = In(node, "in", n);
++  if (ramp.keys.size() < 2) {
++    return in;
++  }
++  array<float> curve;
++  curve.resize(RAMP_TABLE_SIZE);
++  for (int i = 0; i < RAMP_TABLE_SIZE; ++i) {
++    curve[i] = ramp.Evaluate(float(i) / float(RAMP_TABLE_SIZE - 1)).x;
++  }
++  return Map(std::min(n, 3), {in}, [&](const std::vector<Value> &v) {
++    FloatCurveNode *const node = Create<FloatCurveNode>();
++    array<float> copy = curve;
++    node->set_curve(copy);
++    node->set_min_x(0.0f);
++    node->set_max_x(1.0f);
++    node->set_extrapolate(false);
++    node->set_fac(1.0f);
++    Set(node, "Value", v[0]);
++    return Output(node->output("Value"), 1);
++  });
++}
++
++/* Hex tiling (Mikkelsen, "Practical Real-Time Hex-Tiling", JCGT 2022) as MaterialX's
++ * mx_hextile_coord: three lookups with random rotation, scale and offset, blended. */
++Value Converter::HexTile(const Value &coord,
++                         const Value &rotation,
++                         const Value &rotationRange,
++                         const Value &scale,
++                         const Value &scaleRange,
++                         const Value &offset,
++                         const Value &offsetRange,
++                         const Value &falloff,
++                         const Value &falloffContrast,
++                         const Value &luma,
++                         const float weightExponent,
++                         const std::function<Value(const Value &)> &sample)
++{
++  const float sqrt3_2 = sqrtf(3.0f) * 2.0f;
++  const Value one = Const(1.0f);
++  const Value cx = Channel(coord, 0);
++  const Value cy = Channel(coord, 1);
++  const Value x = Mul(cx, Const(sqrt3_2));
++  const Value y = Mul(cy, Const(sqrt3_2));
++  /* Skewed into a grid of triangles. */
++  const Value sx = Sub(x, Mul(y, Const(0.57735027f)));
++  const Value sy = Mul(y, Const(1.15470054f));
++  const Value bx = Math(NODE_MATH_FLOOR, sx);
++  const Value by = Math(NODE_MATH_FLOOR, sy);
++  const Value fx = Sub(sx, bx);
++  const Value fy = Sub(sy, by);
++  const Value fz = Sub(Sub(one, fx), fy);
++  const Value s = Sub(one, Math(NODE_MATH_GREATER_THAN, fz, Const(0.0f)));
++  const Value s2 = Sub(Mul(s, Const(2.0f)), one);
++  const Value tileWeights[3] = {
++      Mul(Mul(fz, Const(-1.0f)), s2), Sub(s, Mul(fy, s2)), Sub(s, Mul(fx, s2))};
++  const Value ids[3][2] = {{Add(bx, s), Add(by, s)},
++                           {Add(bx, s), Add(by, Sub(one, s))},
++                           {Add(bx, Sub(one, s)), Add(by, s)}};
++  const Value rotLow = Channel(rotationRange, 0);
++  const Value rotHigh = Channel(rotationRange, 1);
++  const Value scaleLow = Channel(scaleRange, 0);
++  const Value scaleHigh = Channel(scaleRange, 1);
++  const Value offLow = Channel(offsetRange, 0);
++  const Value offHigh = Channel(offsetRange, 1);
++
++  Value colors[3], weights[3], alphaWeights[3];
++  for (int i = 0; i < 3; ++i) {
++    const Value &idx = ids[i][0];
++    const Value &idy = ids[i][1];
++    const Value ctrx = Div(Add(idx, Mul(idy, Const(0.5f))), Const(sqrt3_2));
++    const Value ctry = Div(Div(idy, Const(1.15470054f)), Const(sqrt3_2));
++    WhiteNoiseTextureNode *const noise = Create<WhiteNoiseTextureNode>();
++    noise->set_dimensions(3);
++    Set(noise, "Vector", Combine({Add(idx, Const(0.12345f)), Add(idy, Const(0.12345f)), Const(0.0f)}));
++    const Value random = Output(noise->output("Color"), 3);
++    const Value rx = Channel(random, 0);
++    const Value ry = Channel(random, 1);
++    const Value angle = Math(NODE_MATH_RADIANS, Mix(rotLow, rotHigh, Mul(rx, rotation)));
++    const Value sn = Math(NODE_MATH_SINE, angle);
++    const Value cs = Math(NODE_MATH_COSINE, angle);
++    const Value sc = Mix(one, Mix(scaleLow, scaleHigh, ry), scale);
++    const Value ox = Mix(offLow, offHigh, Mul(rx, offset));
++    const Value oy = Mix(offLow, offHigh, Mul(ry, offset));
++    const Value dx = Sub(cx, ctrx);
++    const Value dy = Sub(cy, ctry);
++    const Value u = Add(Add(Div(Sub(Mul(dx, cs), Mul(dy, sn)), sc), ctrx), ox);
++    const Value v = Add(Add(Div(Add(Mul(dx, sn), Mul(dy, cs)), sc), ctry), oy);
++    colors[i] = Resize(sample(Combine({u, v})), 4);
++    const Value lw = Mix(one, Dot(Resize(colors[i], 3), luma), falloffContrast);
++    const Value tw = Math(NODE_MATH_POWER,
++                          Math(NODE_MATH_MAXIMUM, tileWeights[i], Const(0.0f)),
++                          Const(weightExponent));
++    weights[i] = Mul(lw, tw);
++    alphaWeights[i] = tw;
++  }
++  const auto normalize = [&](Value *w) {
++    const Value sum = Math(NODE_MATH_MAXIMUM, Add(Add(w[0], w[1]), w[2]), Const(1e-8f));
++    for (int i = 0; i < 3; ++i) {
++      w[i] = Div(w[i], sum);
++    }
++  };
++  const bool gain = !(falloff.IsConstant() && falloff.v[0] == 0.5f);
++  for (Value *w : {weights, alphaWeights}) {
++    normalize(w);
++    if (gain) {
++      const Value r = Clamp(falloff, Const(0.001f), Const(0.999f));
++      for (int i = 0; i < 3; ++i) {
++        const Value a = Mul(Sub(Div(one, r), Const(2.0f)), Sub(one, Mul(w[i], Const(2.0f))));
++        w[i] = Mix(Div(Sub(a, w[i]), Sub(a, one)),
++                   Div(w[i], Add(a, one)),
++                   Math(NODE_MATH_LESS_THAN, w[i], Const(0.5f)));
++      }
++      normalize(w);
++    }
++  }
++  Value rgb = Const(0.0f, 0.0f, 0.0f);
++  Value alpha = Const(0.0f);
++  for (int i = 0; i < 3; ++i) {
++    rgb = Add(rgb, Mul(Resize(colors[i], 3), weights[i]));
++    alpha = Add(alpha, Mul(Channel(colors[i], 3), alphaWeights[i]));
++  }
++  rgb.n = 4;
++  rgb.alpha = alpha.out;
++  rgb.v[3] = alpha.v[0];
++  return rgb;
++}
++
+ Value Converter::Eval(const TfToken &node, const TfToken &output)
+ {
+   const auto key = std::make_pair(node, output);
+@@ -1398,13 +1946,48 @@
+   }
+ 
+   /* Textures. */
+-  if (f == "image" || f == "gltf_image" || f == "gltf_colorimage" || f == "hextiledimage") {
+-    Value uv = TexCoord(node);
+-    if (f == "hextiledimage") {
+-      /* Plain tiling, without the random offset of each hexagon. */
+-      uv = Mul(uv, In(node, "tiling", 2, Const(1.0f)));
+-    }
+-    return Image(node, "file", uv, false, n);
++  if (f == "image" || f == "gltf_image" || f == "gltf_colorimage") {
++    return Image(node, "file", TexCoord(node), false, n);
++  }
++  if (f == "hextiledimage") {
++    const Value uv = Mul(TexCoord(node), In(node, "tiling", 2, Const(1.0f)));
++    const Value result = HexTile(uv,
++                                 scalar("rotation", 1.0f),
++                                 In(node, "rotationrange", 2, Const(0.0f, 360.0f, 0.0f)),
++                                 scalar("scale", 1.0f),
++                                 In(node, "scalerange", 2, Const(0.5f, 2.0f, 0.0f)),
++                                 scalar("offset", 1.0f),
++                                 In(node, "offsetrange", 2, Const(0.0f, 1.0f, 0.0f)),
++                                 scalar("falloff", 0.5f),
++                                 scalar("falloffcontrast", 0.5f),
++                                 In(node, "lumacoeffs", 3, luma),
++                                 7.0f,
++                                 [&](const Value &coord) {
++                                   return Image(node, "file", coord, false, 4);
++                                 });
++    return Resize(result, n);
++  }
++  if (f == "kma_color_hextiling") {
++    /* Karma's hex tiling, with its parameters mapped onto MaterialX's. */
++    const Value size = Math(NODE_MATH_MAXIMUM, scalar("size", 1.0f), Const(1e-6f));
++    const Value uv = Div(Mul(TexCoord(node), scalar("scale", 1.0f)), size);
++    const Value rot = scalar("rot");
++    const Value randRot = Mul(scalar("rand_rot", 0.5f), Const(360.0f));
++    const Value randScale = scalar("rand_scale");
++    const Value result = HexTile(
++        uv,
++        Const(1.0f),
++        Combine({rot, Add(rot, randRot)}),
++        Const(1.0f),
++        Combine({Sub(Const(1.0f), randScale), Add(Const(1.0f), randScale)}),
++        Const(1.0f),
++        Const(0.0f, 1.0f, 0.0f),
++        scalar("contrast_falloff", 0.6f),
++        scalar("contrast", 0.5f),
++        luma,
++        std::max(1.0f, In(node, "weightexp", 1, Const(7.0f)).v[0]),
++        [&](const Value &coord) { return Image(node, "file", coord, false, 4); });
++    return Resize(result, n);
+   }
+   if (f == "tiledimage") {
+     Value uv = Mul(TexCoord(node), In(node, "uvtiling", 2, Const(1.0f)));
+@@ -1521,6 +2104,114 @@
+   if (f == "time" || f == "frame") {
+     return Const(0.0f);
+   }
++  if (f == "curveadjust") {
++    return CurveAdjust(node, n);
++  }
++
++  /* Karma's nodes. */
++  if (f == "kma_ramp" || f == "kma_rampconst") {
++    RampCurve ramp;
++    const std::string prefix = (f == "kma_ramp") ? "" : (n == 1) ? "f" : "v";
++    if (!RampData(node, prefix, &ramp)) {
++      return Resize(Const(0.0f), n);
++    }
++    return BakeRamp(ramp, scalar("t"), n);
++  }
++  if (f == "kma_ao") {
++    AmbientOcclusionNode *const ao = Create<AmbientOcclusionNode>();
++    ao->set_samples(std::clamp(Int(node, "samples", 4), 1, 128));
++    const Value distance = scalar("maxdistance", 1e18f);
++    Set(ao, "Distance", distance.IsConstant() && distance.v[0] > 1e18f ? Const(0.0f) : distance);
++    return Output(ao->output("AO"), 1);
++  }
++  if (f == "kma_curvature") {
++    /* Cycles' pointiness, 0.5 on flat areas, as a signed curvature. */
++    const Value pointiness = Output(Create<GeometryNode>()->output("Pointiness"), 1);
++    const Value curvature = Mul(Sub(pointiness, Const(0.5f)), Const(2.0f));
++    const std::string &name = output.GetString();
++    if (name == "convex") {
++      return Add(Mul(Math(NODE_MATH_MAXIMUM, curvature, Const(0.0f)), scalar("convexscale", 1.0f)),
++                 scalar("convexbias"));
++    }
++    if (name == "concave") {
++      return Add(Mul(Math(NODE_MATH_MAXIMUM, Mul(curvature, Const(-1.0f)), Const(0.0f)),
++                     scalar("concavescale", 1.0f)),
++                 scalar("concavebias"));
++    }
++    return curvature;
++  }
++  if (f == "kma_roundededge") {
++    if (output.GetString() == "roundMask") {
++      return Const(1.0f);
++    }
++    BevelNode *const bevel = Create<BevelNode>();
++    bevel->set_samples(std::clamp(Int(node, "samples", 4), 1, 128));
++    Set(bevel, "Radius", scalar("radius", 0.01f));
++    return Output(bevel->output("Normal"), 3);
++  }
++  if (f == "kma_rayswitch") {
++    if (output.GetString() == "raytype") {
++      return Const(0.0f);
++    }
++    LightPathNode *const path = Create<LightPathNode>();
++    const auto is = [&](const char *socket) { return Output(path->output(socket), 1); };
++    Value result = in("glossy_reflection", Const(1.0f));
++    result = Mix(result, in("glossy_transmission", Const(1.0f)), is("Is Transmission Ray"));
++    result = Mix(result, in("diffuse", Const(1.0f)), is("Is Diffuse Ray"));
++    result = Mix(result, in("volume", Const(1.0f)), is("Is Volume Scatter Ray"));
++    result = Mix(result, in("shadow", Const(1.0f)), is("Is Shadow Ray"));
++    return Mix(result, in("camera", Const(1.0f)), is("Is Camera Ray"));
++  }
++  if (f == "kma_melanin") {
++    /* Absorption of hair pigments as in Cycles' Principled Hair BSDF. */
++    const Value melanin = Math(NODE_MATH_LOGARITHM,
++                               Math(NODE_MATH_MAXIMUM,
++                                    Sub(Const(1.0f), scalar("melanin")),
++                                    Const(1e-4f)),
++                               Const(float(M_E)));
++    const Value amount = Mul(melanin, Const(-1.0f));
++    const Value redness = Int(node, "mode") ? Div(scalar("pheomelanin"),
++                                                  Math(NODE_MATH_MAXIMUM, amount, Const(1e-4f))) :
++                                              scalar("redness");
++    const Value eumelanin = Mul(amount, Sub(Const(1.0f), redness));
++    const Value pheomelanin = Mul(amount, redness);
++    const Value absorption = Mul(Add(Mul(Const(0.506f, 0.841f, 1.653f), eumelanin),
++                                     Mul(Const(0.343f, 0.733f, 1.924f), pheomelanin)),
++                                 scalar("scale", 1.0f));
++    if (output.GetString() == "absorp") {
++      return absorption;
++    }
++    return Map(3, {absorption}, [&](const std::vector<Value> &v) {
++      return Math(NODE_MATH_EXPONENT, Mul(v[0], Const(-1.0f)));
++    });
++  }
++  if (f == "kma_voronoinoise3d" || f == "kma_voronoinoise2d") {
++    const bool is2d = f == "kma_voronoinoise2d";
++    const int dims = is2d ? 2 : 3;
++    const Value position = Add(Mul(Connected(node, "position") ? In(node, "position", dims) :
++                                   is2d                         ? TexCoord(node) :
++                                                                  Position("object"),
++                                   In(node, "freq", dims, Const(1.0f))),
++                               In(node, "offset", dims));
++    const std::string &name = output.GetString();
++    VoronoiTextureNode *const voronoi = Create<VoronoiTextureNode>();
++    voronoi->set_dimensions(dims);
++    voronoi->set_scale(1.0f);
++    voronoi->set_detail(0.0f);
++    voronoi->set_feature((name == "p2") ? NODE_VORONOI_F2 : NODE_VORONOI_F1);
++    voronoi->set_metric(Int(node, "metric") == 1 ? NODE_VORONOI_MANHATTAN : NODE_VORONOI_EUCLIDEAN);
++    Set(voronoi, "Vector", position);
++    Set(voronoi, "Randomness", scalar("jitter", 1.0f));
++    if (name == "p1" || name == "p2" || name == "p3") {
++      return Output(voronoi->output("Position"), 3);
++    }
++    return Output(voronoi->output("Distance"), 1);
++  }
++
++  Value expanded;
++  if (Expand(node, output, &expanded)) {
++    return expanded;
++  }
+ 
+   LOG_WARNING << "MaterialX node " << node.id << " is not supported, in " << _id.GetText();
+   Value fallback;
+@@ -1750,6 +2441,82 @@
+   return true;
+ }
+ 
++/* Karma's hair and fur, as Cycles' Principled Hair BSDF with melanin concentration. */
++bool Converter::Hair(const NodeInfo &node, ShaderInput *input)
++{
++  const Value white = Const(1.0f, 1.0f, 1.0f);
++  const auto s = [&](const char *name, const float d) { return In(node, name, 1, Const(d)); };
++  const auto c = [&](const char *name) { return In(node, name, 3, white); };
++
++  PrincipledHairBsdfNode *const hair = Create<PrincipledHairBsdfNode>();
++  hair->set_model(NODE_PRINCIPLED_HAIR_CHIANG);
++  hair->set_parametrization(NODE_PRINCIPLED_HAIR_PIGMENT_CONCENTRATION);
++  Set(hair, "Melanin", s("melanin", 0.4f));
++  Set(hair, "Melanin Redness", s("melaninRedness", 0.1f));
++  Set(hair, "Tint", Mul(c("tint"), c("baseColor")));
++  const Value roughness = s("roughness", 0.3f);
++  Set(hair, "Roughness", roughness);
++  Set(hair, "Radial Roughness",
++      Int(node, "roughnessAnisotropic") ? s("roughnessAzimuthal", 0.3f) : roughness);
++  Set(hair, "Coat", s("coat", 0.0f));
++  Set(hair, "IOR", s("ior", 1.55f));
++  Set(hair, "Offset", s("shift", 0.03f));
++  Set(hair, "Random Color", s("melaninRandomize", 0.0f));
++  Set(hair, "Random Roughness", s("roughnessRandomize", 0.0f));
++  ShaderOutput *closure = hair->output("BSDF");
++
++  const Value diffuse = s("diffuse", 0.0f);
++  if (!diffuse.IsConstant() || diffuse.v[0] > 0.0f) {
++    DiffuseBsdfNode *const bsdf = Create<DiffuseBsdfNode>();
++    Set(bsdf, "Color", c("diffuseColor"));
++    MixClosureNode *const mix = Create<MixClosureNode>();
++    Set(mix, "Fac", diffuse);
++    _graph->connect(closure, mix->input("Closure1"));
++    _graph->connect(bsdf->output("BSDF"), mix->input("Closure2"));
++    closure = mix->output("Closure");
++  }
++  const Value base = s("base", 1.0f);
++  if (!base.IsConstant() || base.v[0] != 1.0f) {
++    MixClosureNode *const mix = Create<MixClosureNode>();
++    Set(mix, "Fac", base);
++    _graph->connect(closure, mix->input("Closure2"));
++    closure = mix->output("Closure");
++  }
++  _graph->connect(closure, input);
++  return true;
++}
++
++/* Karma's volume shader (also inside the Pyro Shader): absorption, scattering and emission
++ * coefficients. */
++bool Converter::Volume(const TfToken &name, ShaderInput *input)
++{
++  const NodeInfo node = Info(name);
++  if (node.family != "kma_volume") {
++    LOG_WARNING << "Volume shader " << node.id << " is not supported, in " << _id.GetText();
++    return false;
++  }
++  const Value black = Const(0.0f, 0.0f, 0.0f);
++  const auto lobe = [&](const Value &anisotropy) {
++    VolumeCoefficientsNode *const volume = Create<VolumeCoefficientsNode>();
++    Set(volume, "Absorption Coefficients", In(node, "absorption", 3, black));
++    Set(volume, "Scatter Coefficients", In(node, "scattering", 3, black));
++    Set(volume, "Emission Coefficients", In(node, "emission", 3, black));
++    Set(volume, "Anisotropy", anisotropy);
++    return volume->output("Volume");
++  };
++  ShaderOutput *closure = lobe(In(node, "anisotropy", 1, Const(0.0f)));
++  const Value secondary = In(node, "secondarymix", 1, Const(0.0f));
++  if (!secondary.IsConstant() || secondary.v[0] > 0.0f) {
++    MixClosureNode *const mix = Create<MixClosureNode>();
++    Set(mix, "Fac", secondary);
++    _graph->connect(closure, mix->input("Closure1"));
++    _graph->connect(lobe(In(node, "secondaryanisotropy", 1, Const(0.0f))), mix->input("Closure2"));
++    closure = mix->output("Closure");
++  }
++  _graph->connect(closure, input);
++  return true;
++}
++
+ bool Converter::Surface(const TfToken &name, ShaderInput *input)
+ {
+   const NodeInfo node = Info(name);
+@@ -1772,6 +2539,15 @@
+   if (f == "disney_principled") {
+     return Disney(node, input);
+   }
++  if (f == "kma_hair" || f == "kma_fur") {
++    return Hair(node, input);
++  }
++  if (f == "dot" || f == "kma_fakecaustics") {
++    if (auto ds = Connection(node, "in").GetUpstreamNodePath()) {
++      return Surface(ds->GetTypedValue(0.0f), input);
++    }
++    return false;
++  }
+   if (f == "surface_unlit") {
+     EmissionNode *const emission = Create<EmissionNode>();
+     Set(emission, "Color", In(node, "emission_color", 3, Const(1.0f, 1.0f, 1.0f)));
+@@ -1857,7 +2633,11 @@
+     return false;
+   }
+   auto ds = node.GetNodeIdentifier();
+-  return ds && TfStringStartsWith(ds->GetTypedValue(0.0f).GetString(), "ND_");
++  if (!ds) {
++    return false;
++  }
++  const std::string id = ds->GetTypedValue(0.0f).GetString();
++  return TfStringStartsWith(id, "ND_") || TfStringStartsWith(id, "kma_");
+ }
+ 
+ }  // namespace
+@@ -1865,7 +2645,8 @@
+ bool IsMaterialXNetwork(HdMaterialNetworkSchema network)
+ {
+   return network && (IsMaterialXNode(network, TerminalNode(network, "surface")) ||
+-                     IsMaterialXNode(network, TerminalNode(network, "displacement")));
++                     IsMaterialXNode(network, TerminalNode(network, "displacement")) ||
++                     IsMaterialXNode(network, TerminalNode(network, "volume")));
+ }
+ 
+ unique_ptr<ShaderGraph> BuildMaterialXGraph(HdMaterialNetworkSchema network,
+@@ -1875,16 +2656,27 @@
+   unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+   Converter converter(network, graph.get(), id);
+   const TfToken surface = TerminalNode(network, "surface");
+-  if (surface.IsEmpty() || !converter.Surface(surface, graph->output()->input("Surface"))) {
++  const TfToken volume = TerminalNode(network, "volume");
++  const bool hasSurface = !surface.IsEmpty() &&
++                          converter.Surface(surface, graph->output()->input("Surface"));
++  const bool hasVolume = !volume.IsEmpty() &&
++                         converter.Volume(volume, graph->output()->input("Volume"));
++  if (!hasSurface && !hasVolume) {
+     return nullptr;
+   }
+-  if (converter.volume) {
++  if (!hasVolume && converter.volume) {
+     graph->connect(converter.volume, graph->output()->input("Volume"));
+   }
+   const TfToken displacement = TerminalNode(network, "displacement");
+   *hasDisplacement = !displacement.IsEmpty() &&
+                      converter.Displacement(displacement,
+                                             graph->output()->input("Displacement"));
++  /* HDCYCLES_DUMP_GRAPHS=folder writes each converted graph as Graphviz, for debugging. */
++  if (const char *folder = getenv("HDCYCLES_DUMP_GRAPHS")) {
++    std::string name = id.GetString();
++    std::replace(name.begin(), name.end(), '/', '_');
++    graph->dump_graph(path_join(folder, name + ".dot").c_str(), true);
++  }
+   return graph;
+ }
+ 

@@ -1,0 +1,231 @@
+Summary: Cylinder (tube) lights render, as bright as in Karma; before, Cycles ignored them.
+hydra: cylinder lights.
+
+Cycles has no cylinder light, and the delegate did not take cylinderLight prims at all. A
+cylinder light is now 16 rect lights forming a prism around its X axis, each as long as the
+cylinder and together as wide as its circumference, facing out. The caps do not emit, as in
+UsdLux. Strength, normalize, color, exposure, light linking and the other light settings are
+those of a rect light; the first face is the light's own Cycles light and the others are copies.
+
+Measured against Karma XPU on a white diffuse plane below the light: within 1% at 2 m and close
+by. All other light types already matched Karma within 0.1%.
+
+Node::set_value takes arrays from the source node, so the copies copy array sockets
+(used_shaders, motion) by value.
+diff --git a/src/hydra/light.cpp b/src/hydra/light.cpp
+--- a/src/hydra/light.cpp
++++ b/src/hydra/light.cpp
+@@ -72,7 +72,8 @@
+       xform = matrixDs->GetTypedValue(0.0f);
+     }
+ 
+-    _object->set_tfm(convert_transform(xform));
++    _baseTfm = convert_transform(xform);
++    _object->set_tfm(_baseTfm);
+   }
+ 
+   if (*dirtyBits & (DirtyBits::DirtyParams | DirtyBits::DirtyTransform)) {
+@@ -184,7 +185,25 @@
+       spot_light->set_smooth(0.0f);
+       _light->set_light_type(LIGHT_POINT);
+     }
+-
++    else if (_lightType == HdPrimTypeTokens->cylinderLight) {
++      /* The cylinder's side as a prism of rect lights facing out, each as long as the
++       * cylinder, together as wide as its circumference; the caps do not emit (UsdLux). */
++      AreaLight *area_light = static_cast<AreaLight *>(_light);
++      const float radius = GetTypedValue<float>(lightDs, HdLightTokens->radius, 0.5f);
++      const float length = GetTypedValue<float>(lightDs, HdLightTokens->length, 1.0f);
++      _cylinderSegments = 16;
++      _cylinderLength = length;
++      _cylinderRadius = radius;
++      area_light->set_sizeu(length);
++      area_light->set_sizev(2.0f * M_PI_F * radius / _cylinderSegments);
++      area_light->set_spread(M_PI_F);
++      area_light->set_is_portal(false);
++
++      const float scale_x = len(transform_get_column(&_baseTfm, 0));
++      const float scale_yz = 0.5f * (len(transform_get_column(&_baseTfm, 1)) +
++                                     len(transform_get_column(&_baseTfm, 2)));
++      area = 2.0f * M_PI_F * radius * scale_yz * length * scale_x;
++    }
+     if (normalize) {
+       if (area != 0) {
+         strength /= area;
+@@ -204,10 +223,9 @@
+     _object->set_lightgroup(ustring(LightProperty(lightDs, "lightgroup")));
+ 
+     /* Light linking: category tokens of the lightLink and shadowLink collections. */
+-    static_cast<HdCyclesSession *>(renderParam)
+-        ->SetLightLinks(_object,
+-                        GetTypedValue<TfToken>(lightDs, HdTokens->lightLink, TfToken()),
+-                        GetTypedValue<TfToken>(lightDs, HdTokens->shadowLink, TfToken()));
++    _lightLink = GetTypedValue<TfToken>(lightDs, HdTokens->lightLink, TfToken());
++    _shadowLink = GetTypedValue<TfToken>(lightDs, HdTokens->shadowLink, TfToken());
++    static_cast<HdCyclesSession *>(renderParam)->SetLightLinks(_object, _lightLink, _shadowLink);
+ 
+     _light->set_strength(strength);
+     _light->set_is_enabled(visible);
+@@ -221,6 +239,10 @@
+     PopulateShaderGraph(lightDs, renderParam);
+   }
+ 
++  if (_lightType == HdPrimTypeTokens->cylinderLight) {
++    SyncCylinderSegments(lock.scene, renderParam);
++  }
++
+   if (_light->is_modified() || _object->is_modified()) {
+     lock.scene->light_manager->tag_update(lock.scene, LightManager::LIGHT_MODIFIED);
+     _object->tag_update(lock.scene);
+@@ -788,12 +810,85 @@
+     HdCyclesSession *const session = static_cast<HdCyclesSession *>(renderParam);
+     session->DeleteNode(_object);
+     session->DeleteNode(_light);
++    for (const auto &[object, light] : _segments) {
++      session->DeleteNode(object);
++      session->DeleteNode(light);
++    }
+   }
+ 
++  _segments.clear();
+   _light = nullptr;
+   _object = nullptr;
+ }
+ 
++void HdCyclesLight::SyncCylinderSegments(Scene *scene, HdRenderParam *renderParam)
++{
++  HdCyclesSession *const session = static_cast<HdCyclesSession *>(renderParam);
++  const size_t extra = size_t(_cylinderSegments - 1);
++  while (_segments.size() > extra) {
++    session->DeleteNode(_segments.back().first);
++    session->DeleteNode(_segments.back().second);
++    _segments.pop_back();
++  }
++  while (_segments.size() < extra) {
++    Object *object = scene->create_node<Object>();
++    Light *light = scene->create_node<AreaLight>();
++    object->set_geometry(light);
++    _segments.emplace_back(object, light);
++  }
++
++  /* Face k looks out along (0, cos, sin) of its angle; rect lights emit along -Z. */
++  const auto place = [&](const int k) {
++    const float angle = 2.0f * M_PI_F * k / _cylinderSegments;
++    const float3 out = make_float3(0.0f, cosf(angle), sinf(angle));
++    return _baseTfm * transform_translate(out * _cylinderRadius) *
++           transform_rotate(angle + M_PI_2_F, make_float3(1.0f, 0.0f, 0.0f));
++  };
++  _object->set_tfm(place(0));
++
++  /* Node::set_value takes arrays away from the source node, so arrays are copied first. */
++  const auto copy = [](Node *dst, const Node *src, const SocketType &socket) {
++    if (dst->equals_value(*src, socket)) {
++      return;
++    }
++    if (socket.type == SocketType::NODE_ARRAY) {
++      array<Node *> value = *static_cast<const array<Node *> *>(
++          static_cast<const void *>(reinterpret_cast<const char *>(src) + socket.struct_offset));
++      dst->set(socket, value);
++    }
++    else if (socket.type == SocketType::TRANSFORM_ARRAY) {
++      array<Transform> value = *static_cast<const array<Transform> *>(
++          static_cast<const void *>(reinterpret_cast<const char *>(src) + socket.struct_offset));
++      dst->set(socket, value);
++    }
++    else if (!socket.is_array()) {
++      dst->set_value(socket, *src, socket);
++    }
++  };
++
++  for (size_t k = 0; k < _segments.size(); ++k) {
++    auto [object, light] = _segments[k];
++    for (const SocketType &socket : _light->type->inputs) {
++      copy(light, _light, socket);
++    }
++    light->name = _light->name;
++    for (const SocketType &socket : _object->type->inputs) {
++      if (socket.name == "geometry" || socket.name == "tfm" || socket.name == "random_id") {
++        continue;
++      }
++      copy(object, _object, socket);
++    }
++    object->name = _object->name;
++    object->set_random_id(hash_uint2(hash_string(_light->name.c_str()), uint(k + 1)));
++    object->set_tfm(place(int(k) + 1));
++    session->SetLightLinks(object, _lightLink, _shadowLink);
++    if (light->is_modified() || object->is_modified()) {
++      object->tag_update(scene);
++      light->tag_update(scene);
++    }
++  }
++}
++
+ void HdCyclesLight::Initialize(HdRenderParam *renderParam)
+ {
+   if (_light) {
+@@ -819,6 +914,10 @@
+     _light = lock.scene->create_node<AreaLight>();
+     static_cast<AreaLight *>(_light)->set_ellipse(false);
+   }
++  else if (_lightType == HdPrimTypeTokens->cylinderLight) {
++    _light = lock.scene->create_node<AreaLight>();
++    static_cast<AreaLight *>(_light)->set_ellipse(false);
++  }
+   else if (_lightType == HdPrimTypeTokens->sphereLight) {
+     /* We can't know in advance if this is spot light or point light, so we set to derived class
+      * SpotLight and change the type later. */
+diff --git a/src/hydra/light.h b/src/hydra/light.h
+--- a/src/hydra/light.h
++++ b/src/hydra/light.h
+@@ -10,6 +10,11 @@
+ #include <pxr/imaging/hd/dataSource.h>
+ #include <pxr/imaging/hd/light.h>
+ 
++#include "util/transform.h"
++
++#include <utility>
++#include <vector>
++
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+ class HdCyclesLight final : public PXR_NS::HdLight {
+@@ -30,9 +35,19 @@
+ 
+   void PopulateShaderGraph(const PXR_NS::HdContainerDataSourceHandle &lightContainer, PXR_NS::HdRenderParam *renderParam);
+ 
++  /* Cycles has no cylinder light: a cylinder light is a prism of rect lights around its axis,
++   * _object and _light the first of them, the others copies of it. */
++  void SyncCylinderSegments(CCL_NS::Scene *scene, PXR_NS::HdRenderParam *renderParam);
++
+   CCL_NS::Object *_object = nullptr;
+   CCL_NS::Light *_light = nullptr;
+   PXR_NS::TfToken _lightType;
++  CCL_NS::Transform _baseTfm = CCL_NS::transform_identity();
++  int _cylinderSegments = 1;
++  float _cylinderLength = 1.0f;
++  float _cylinderRadius = 0.5f;
++  std::vector<std::pair<CCL_NS::Object *, CCL_NS::Light *>> _segments;
++  PXR_NS::TfToken _lightLink, _shadowLink;
+ };
+ 
+ HDCYCLES_NAMESPACE_CLOSE_SCOPE
+diff --git a/src/hydra/render_delegate.cpp b/src/hydra/render_delegate.cpp
+--- a/src/hydra/render_delegate.cpp
++++ b/src/hydra/render_delegate.cpp
+@@ -85,6 +85,7 @@
+     HdPrimTypeTokens->domeLight,
+     HdPrimTypeTokens->rectLight,
+     HdPrimTypeTokens->sphereLight,
++    HdPrimTypeTokens->cylinderLight,
+ };
+ 
+ const TfTokenVector kSupportedBPrimTypes = {
+@@ -337,7 +338,7 @@
+   }
+   if (typeId == HdPrimTypeTokens->diskLight || typeId == HdPrimTypeTokens->distantLight ||
+       typeId == HdPrimTypeTokens->domeLight || typeId == HdPrimTypeTokens->rectLight ||
+-      typeId == HdPrimTypeTokens->sphereLight)
++      typeId == HdPrimTypeTokens->sphereLight || typeId == HdPrimTypeTokens->cylinderLight)
+   {
+     return new HdCyclesLight(sprimId, typeId);
+   }

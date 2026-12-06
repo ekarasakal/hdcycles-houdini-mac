@@ -1,0 +1,73 @@
+#usda 1.0
+(
+    upAxis = "Y"
+)
+# Volumes whose shaders read no field (a constant density) render over the active voxels of
+# their density field, as in Karma (patch 0029).
+def Xform "World"
+{
+    def Camera "cam"
+    {
+        float focalLength = 35
+        float horizontalAperture = 36
+        float verticalAperture = 18
+        double3 xformOp:translate = (0, 0, 9)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Material "glow"
+    {
+        token outputs:mtlx:volume.connect = </World/glow/v.outputs:out>
+        def Shader "v"
+        {
+            uniform token info:id = "kma_volume"
+            color3f inputs:absorption = (0.3, 0.3, 0.3)
+            color3f inputs:emission = (0.2, 0.1, 0.02)
+            token outputs:out
+        }
+    }
+    def Material "smoke"
+    {
+        token outputs:mtlx:volume.connect = </World/smoke/v.outputs:out>
+        def Shader "v"
+        {
+            uniform token info:id = "kma_volume"
+            color3f inputs:absorption = (1.2, 0.6, 0.2)
+            token outputs:out
+        }
+    }
+    def Volume "glowing" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        rel material:binding = </World/glow>
+        rel field:density = </World/glowing/density>
+        rel field:vel = </World/glowing/vel>
+        double3 xformOp:translate = (-1.5, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        def OpenVDBAsset "density"
+        {
+            asset filePath = @./vdb/fire.vdb@
+            token fieldName = "density"
+        }
+        def OpenVDBAsset "vel"
+        {
+            asset filePath = @./vdb/fire.vdb@
+            token fieldName = "vel"
+        }
+    }
+    def Volume "absorbing" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        rel material:binding = </World/smoke>
+        rel field:density = </World/absorbing/density>
+        double3 xformOp:translate = (1.5, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        def OpenVDBAsset "density"
+        {
+            asset filePath = @./vdb/fire.vdb@
+            token fieldName = "density"
+        }
+    }
+    def DomeLight "dome"
+    {
+        float inputs:intensity = 0.5
+        bool karma:light:renderlightgeo = 1
+    }
+}

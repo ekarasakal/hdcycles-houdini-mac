@@ -1,0 +1,526 @@
+Summary: Materials look like in Karma: standard_surface sheen, OpenPBR coat darkening and textures with alpha now match Karma within a few percent.
+Match Karma's sheen, coat darkening and texture alpha.
+
+Measured against Karma XPU on spheres under a sun and a dome.
+
+- Sheen of MaterialX standard_surface (and Karma's Material Builder) is the Conty-Kulla ("Charlie")
+  sheen_bsdf; Cycles only had Zeltner's microfiber sheen, which is OpenPBR's fuzz and gave 2-5x
+  less sheen. New closure CLOSURE_BSDF_SHEEN_CHARLIE_ID (bsdf_sheen.h), with MaterialX's NDF and
+  Neubelt visibility, uniform hemisphere sampling, and a 32x32 directional albedo table
+  (table_sheen_charlie_E, integrated numerically) for MaterialX's layering: the base keeps
+  1 - weight * albedo. The Principled BSDF has a new Sheen Distribution (microfiber, charlie),
+  passed in a spare byte of SVMNodePrincipledBsdfData; the Sheen BSDF node has charlie too. Now
+  within 5% of Karma (was 40%).
+- OpenPBR coat darkening (coat_darkening, default 1) multiplies the base and specular tint by
+  (1 - K) / (1 - E K) as MaterialX's open_pbr_surface does. Coated OpenPBR was up to 60% too
+  bright, now within 3%.
+- Image files with straight alpha (PNG, TGA, most TIFFs) are premultiplied, as Karma and
+  OpenImageIO read them, in MaterialX images and UsdUVTexture. EXR stays as it is.
+
+Changing the kernel recompiles the Metal kernels once (about 12 minutes on an M3 Ultra).
+diff --git a/src/hydra/material.cpp b/src/hydra/material.cpp
+--- a/src/hydra/material.cpp
++++ b/src/hydra/material.cpp
+@@ -617,6 +617,24 @@
+       const GfVec4f bias = GetNodeParameter(
+           srcSchema, CyclesMaterialTokens->bias, GfVec4f(0.0f));
+ 
++      /* Premultiplied, as Karma reads it. */
++      const SdfAssetPath file = GetNodeParameter(
++          srcSchema, TfToken("file"), SdfAssetPath());
++      const std::string filePath = file.GetResolvedPath().empty() ? file.GetAssetPath() :
++                                                                    file.GetResolvedPath();
++      if (!filePath.empty() && ImageHasUnassociatedAlpha(filePath)) {
++        VectorMathNode *const premultiply = shaderGraph->create_node<VectorMathNode>();
++        premultiply->set_math_type(NODE_VECTOR_MATH_MULTIPLY);
++        shaderGraph->connect(output, premultiply->input("Vector1"));
++        ShaderOutput *const alpha = srcNodeIt->second.node->output("Alpha");
++        CombineXYZNode *const alpha3 = shaderGraph->create_node<CombineXYZNode>();
++        shaderGraph->connect(alpha, alpha3->input("X"));
++        shaderGraph->connect(alpha, alpha3->input("Y"));
++        shaderGraph->connect(alpha, alpha3->input("Z"));
++        shaderGraph->connect(alpha3->output("Vector"), premultiply->input("Vector2"));
++        output = premultiply->output("Vector");
++      }
++
+       /* Normal map textures are usually scaled to -1..1, the normal map node does that too. */
+       if (!isNormal && (scale != GfVec4f(1.0f) || bias != GfVec4f(0.0f))) {
+         VectorMathNode *const math = shaderGraph->create_node<VectorMathNode>();
+diff --git a/src/hydra/materialx.cpp b/src/hydra/materialx.cpp
+--- a/src/hydra/materialx.cpp
++++ b/src/hydra/materialx.cpp
+@@ -3,6 +3,7 @@
+  * SPDX-License-Identifier: Apache-2.0 */
+ 
+ #include "hydra/materialx.h"
++#include "hydra/util.h"
+ 
+ #include "scene/shader_graph.h"
+ #include "scene/shader_nodes.h"
+@@ -954,7 +955,13 @@
+   }
+   Set(image, "Vector", uv);
+ 
+-  const Value color = Output(image->output("Color"), 4, image->output("Alpha"));
++  Value color = Output(image->output("Color"), 4, image->output("Alpha"));
++  if (ImageHasUnassociatedAlpha(fileName)) {
++    /* Premultiplied, as Karma reads it. */
++    color = Mul(Output(image->output("Color"), 3), Output(image->output("Alpha"), 1));
++    color.n = 4;
++    color.alpha = image->output("Alpha");
++  }
+   return Resize(color, n);
+ }
+ 
+@@ -2293,6 +2300,8 @@
+   Set(bsdf, "Sheen Weight", s("sheen", 0.0f));
+   Set(bsdf, "Sheen Tint", c("sheen_color"));
+   Set(bsdf, "Sheen Roughness", s("sheen_roughness", 0.3f));
++  /* standard_surface's sheen_bsdf is Conty-Kulla; OpenPBR's fuzz is Zeltner, Cycles' own. */
++  bsdf->set_sheen_distribution(CLOSURE_BSDF_SHEEN_CHARLIE_ID);
+   Set(bsdf, "Coat Weight", s("coat", 0.0f));
+   Set(bsdf, "Coat Tint", c("coat_color"));
+   Set(bsdf, "Coat Roughness", s("coat_roughness", 0.1f));
+@@ -2328,13 +2337,32 @@
+   /* The tint applies both when entering and leaving, Cycles applies the base color once. */
+   base = Mix(
+       base, absorbs ? white : Mul(transmissionColor, transmissionColor), transmission);
++
++  /* Coat darkening, as in MaterialX's open_pbr_surface: light reflected back into the base
++   * inside the coat darkens it by (1 - K) / (1 - E K), K the coat's internal reflectance and E
++   * an estimate of the base albedo. Cycles' coat has no such term. */
++  Value specularTint = c("specular_color");
++  const Value coatDarkening = Mul(s("coat_weight", 0.0f), s("coat_darkening", 1.0f));
++  if (!(coatDarkening.IsConstant() && coatDarkening.v[0] == 0.0f)) {
++    const Value coatIor = s("coat_ior", 1.6f);
++    const Value f0 = Pow(Div(Sub(coatIor, Const(1.0f)), Add(coatIor, Const(1.0f))), Const(2.0f));
++    const Value k = Sub(Const(1.0f), Div(Sub(Const(1.0f), f0), Mul(coatIor, coatIor)));
++    const Value dielectric = Mix(c("base_color"), c("subsurface_color"), subsurface);
++    const Value metal = Mul(c("base_color"), s("specular_weight", 1.0f));
++    const Value albedo = Mix(dielectric, metal, s("base_metalness", 0.0f));
++    const Value darkening = Div(Resize(Sub(Const(1.0f), k), 3),
++                                Sub(Resize(Const(1.0f), 3), Mul(albedo, k)));
++    const Value factor = Mix(white, darkening, coatDarkening);
++    base = Mul(base, factor);
++    specularTint = Mul(specularTint, factor);
++  }
+   Set(bsdf, "Base Color", base);
+   Set(bsdf, "Diffuse Roughness", s("base_diffuse_roughness", 0.0f));
+   Set(bsdf, "Metallic", s("base_metalness", 0.0f));
+   Set(bsdf, "Roughness", s("specular_roughness", 0.3f));
+   Set(bsdf, "IOR", s("specular_ior", 1.5f));
+   Set(bsdf, "Specular IOR Level", Mul(s("specular_weight", 1.0f), Const(0.5f)));
+-  Set(bsdf, "Specular Tint", c("specular_color"));
++  Set(bsdf, "Specular Tint", specularTint);
+   Set(bsdf, "Anisotropic", s("specular_roughness_anisotropy", 0.0f));
+   Set(bsdf, "Transmission Weight", transmission);
+   Set(bsdf, "Subsurface Weight", subsurface);
+diff --git a/src/hydra/util.cpp b/src/hydra/util.cpp
+--- a/src/hydra/util.cpp
++++ b/src/hydra/util.cpp
+@@ -4,6 +4,12 @@
+  * SPDX-License-Identifier: Apache-2.0 */
+ 
+ #include "hydra/util.h"
++
++#include <OpenImageIO/imageio.h>
++
++#include <cstring>
++#include <mutex>
++#include <unordered_map>
+ #include "hydra/session.h"
+ #include "scene/geometry.h"
+ #include "scene/attribute.h"
+@@ -259,4 +265,35 @@
+   std::memcpy(attr->data_for_write(), data, size);
+ }
+ 
++bool ImageHasUnassociatedAlpha(const std::string &path)
++{
++  static std::mutex mutex;
++  static std::unordered_map<std::string, bool> cache;
++  const std::lock_guard<std::mutex> lock(mutex);
++  const auto it = cache.find(path);
++  if (it != cache.end()) {
++    return it->second;
++  }
++  std::string file = path;
++  for (const char *tag : {"<UDIM>", "<udim>"}) {
++    const size_t pos = file.find(tag);
++    if (pos != std::string::npos) {
++      file.replace(pos, strlen(tag), "1001");
++    }
++  }
++  bool result = false;
++  OIIO::ImageSpec config;
++  config.attribute("oiio:UnassociatedAlpha", 1);
++  if (auto in = OIIO::ImageInput::open(file, &config)) {
++    const OIIO::ImageSpec &spec = in->spec();
++    result = spec.alpha_channel >= 0 && spec.get_int_attribute("oiio:UnassociatedAlpha", 0) != 0;
++    in->close();
++  }
++  else {
++    OIIO::geterror();
++  }
++  cache.emplace(path, result);
++  return result;
++}
++
+ HDCYCLES_NAMESPACE_CLOSE_SCOPE
+diff --git a/src/hydra/util.h b/src/hydra/util.h
+--- a/src/hydra/util.h
++++ b/src/hydra/util.h
+@@ -125,6 +125,11 @@
+                        const std::function<PXR_NS::VtVec3fArray(const PXR_NS::VtVec3fArray &)>
+                            &remap = nullptr);
+ 
++/* Whether an image file has an alpha channel that is not premultiplied (PNG, TGA, most TIFFs).
++ * Karma, like OpenImageIO, premultiplies those when it reads them; the converters do the same
++ * so that textures with alpha look alike. A <UDIM> path is checked by its 1001 tile. */
++bool ImageHasUnassociatedAlpha(const std::string &path);
++
+ /* Convert a Hydra primvar value to a Cycles attribute. */
+ void ApplyPrimvars(CCL_NS::AttributeSet &attributes,
+                    const CCL_NS::ustring &name,
+diff --git a/src/kernel/closure/bsdf_sheen.h b/src/kernel/closure/bsdf_sheen.h
+--- a/src/kernel/closure/bsdf_sheen.h
++++ b/src/kernel/closure/bsdf_sheen.h
+@@ -139,4 +139,107 @@
+   return LABEL_REFLECT | LABEL_DIFFUSE;
+ }
+ 
++/* Conty-Kulla ("Charlie") sheen, the sheen_bsdf of MaterialX standard_surface:
++ * D = (2 + 1/a) sin(theta_h)^(1/a) / 2pi with Neubelt's visibility 1 / 4(NL + NV - NL NV).
++ * Estevez and Kulla, "Production Friendly Microfacet Sheen BRDF" (2017). */
++
++struct CharlieSheenBsdf {
++  SHADER_CLOSURE_BASE;
++  float roughness;
++};
++
++static_assert(sizeof(ShaderClosure) >= sizeof(CharlieSheenBsdf), "CharlieSheenBsdf is too large!");
++
++ccl_device_inline float bsdf_sheen_charlie_albedo(KernelGlobals kg,
++                                                  const float cosNI,
++                                                  const float roughness)
++{
++  return lookup_table_read_2D(kg,
++                              saturatef(cosNI),
++                              roughness,
++                              kernel_data.tables.sheen_charlie_E,
++                              SHEEN_RES_MU,
++                              SHEEN_RES_ROUGH);
++}
++
++/* Set up the sheen, and return its directional albedo (not tinted) for layering. */
++ccl_device float bsdf_sheen_charlie_setup(KernelGlobals kg,
++                                          ccl_private ShaderData *sd,
++                                          const Spectrum weight,
++                                          const float3 N,
++                                          const float roughness)
++{
++  const float r = clamp(roughness, 0.0f, 1.0f);
++  const float albedo = bsdf_sheen_charlie_albedo(kg, dot(N, sd->wi), r);
++  if (albedo < 1e-5f) {
++    return 0.0f;
++  }
++
++  CharlieSheenBsdf sheen;
++  ccl_private CharlieSheenBsdf *bsdf = bsdf_alloc_maybe_emission(sd, &sheen, weight);
++  if (!bsdf) {
++    return albedo;
++  }
++  bsdf->type = CLOSURE_BSDF_SHEEN_CHARLIE_ID;
++  bsdf->N = N;
++  bsdf->roughness = r;
++  /* Sample in proportion to what the closure reflects. */
++  bsdf->sample_weight *= albedo;
++  if (bsdf != &sheen) {
++    sd->runtime_flag |= (SR_BSDF | SR_BSDF_HAS_EVAL);
++  }
++  return albedo;
++}
++
++ccl_device_inline float bsdf_sheen_charlie_f(const float roughness,
++                                             const float cosNI,
++                                             const float cosNO,
++                                             const float cosNH)
++{
++  const float inv = 1.0f / fmaxf(roughness, 0.005f);
++  const float sin2 = fmaxf(1.0f - cosNH * cosNH, 0.0f);
++  const float D = (2.0f + inv) * powf(sin2, 0.5f * inv) * (0.5f * M_1_PI_F);
++  return D / (4.0f * (cosNO + cosNI - cosNO * cosNI));
++}
++
++ccl_device Spectrum bsdf_sheen_charlie_eval(const ccl_private ShaderClosure *sc,
++                                            const float3 wi,
++                                            const float3 wo,
++                                            ccl_private float *pdf)
++{
++  const ccl_private CharlieSheenBsdf *bsdf = (const ccl_private CharlieSheenBsdf *)sc;
++  const float cosNI = dot(bsdf->N, wi);
++  const float cosNO = dot(bsdf->N, wo);
++  if (!(cosNI > 0.0f && cosNO > 0.0f)) {
++    *pdf = 0.0f;
++    return zero_spectrum();
++  }
++  const float cosNH = dot(bsdf->N, normalize(wi + wo));
++  *pdf = 0.5f * M_1_PI_F;
++  return make_spectrum(bsdf_sheen_charlie_f(bsdf->roughness, cosNI, cosNO, cosNH) * cosNO);
++}
++
++ccl_device int bsdf_sheen_charlie_sample(const ccl_private ShaderClosure *sc,
++                                         const float3 Ng,
++                                         const float3 wi,
++                                         const float2 rand,
++                                         ccl_private Spectrum *eval,
++                                         ccl_private float3 *wo,
++                                         ccl_private float *pdf)
++{
++  const ccl_private CharlieSheenBsdf *bsdf = (const ccl_private CharlieSheenBsdf *)sc;
++  /* The lobe is wide and peaks at grazing angles: sample the hemisphere uniformly. */
++  sample_uniform_hemisphere(bsdf->N, rand, wo, pdf);
++  const float cosNI = dot(bsdf->N, wi);
++  const float cosNO = dot(bsdf->N, *wo);
++  if (!(dot(Ng, *wo) > 0.0f && cosNI > 0.0f && cosNO > 0.0f)) {
++    *pdf = 0.0f;
++    *eval = zero_spectrum();
++    return LABEL_NONE;
++  }
++  const float cosNH = dot(bsdf->N, normalize(wi + *wo));
++  *eval = make_spectrum(bsdf_sheen_charlie_f(bsdf->roughness, cosNI, cosNO, cosNH) * cosNO);
++  return LABEL_REFLECT | LABEL_DIFFUSE;
++}
++
+ CCL_NAMESPACE_END
+diff --git a/src/kernel/closure/bsdf.h b/src/kernel/closure/bsdf.h
+--- a/src/kernel/closure/bsdf.h
++++ b/src/kernel/closure/bsdf.h
+@@ -292,6 +292,9 @@
+ #  endif
+     case CLOSURE_BSDF_SHEEN_ID:
+       label = bsdf_sheen_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
++      break;
++    case CLOSURE_BSDF_SHEEN_CHARLIE_ID:
++      label = bsdf_sheen_charlie_sample(sc, Ng, sd->wi, rand_xy, eval, wo, pdf);
+       *sampled_roughness = one_float2();
+       *eta = 1.0f;
+       break;
+@@ -431,6 +434,11 @@
+       *roughness = make_float2(alpha, alpha);
+       *eta = 1.0f;
+       break;
++    case CLOSURE_BSDF_SHEEN_CHARLIE_ID:
++      alpha = ((ccl_private CharlieSheenBsdf *)sc)->roughness;
++      *roughness = make_float2(alpha, alpha);
++      *eta = 1.0f;
++      break;
+ #endif
+     default:
+       *roughness = one_float2();
+@@ -525,6 +533,7 @@
+       break;
+ #  endif
+     case CLOSURE_BSDF_SHEEN_ID:
++    case CLOSURE_BSDF_SHEEN_CHARLIE_ID:
+       label = LABEL_REFLECT | LABEL_DIFFUSE;
+       break;
+ #endif
+@@ -638,6 +647,9 @@
+     case CLOSURE_BSDF_SHEEN_ID:
+       eval = bsdf_sheen_eval(sc, sd->wi, wo, pdf);
+       break;
++    case CLOSURE_BSDF_SHEEN_CHARLIE_ID:
++      eval = bsdf_sheen_charlie_eval(sc, sd->wi, wo, pdf);
++      break;
+ #endif
+     default:
+       break;
+diff --git a/src/kernel/svm/closure.h b/src/kernel/svm/closure.h
+--- a/src/kernel/svm/closure.h
++++ b/src/kernel/svm/closure.h
+@@ -46,6 +46,7 @@
+       offset += sizeof(SVMNodeDiffuseBsdfData) / sizeof(uint);
+       break;
+     case CLOSURE_BSDF_SHEEN_ID:
++    case CLOSURE_BSDF_SHEEN_CHARLIE_ID:
+     case CLOSURE_BSDF_ASHIKHMIN_VELVET_ID:
+     case CLOSURE_BSDF_TRANSLUCENT_ID:
+     case CLOSURE_BSDF_TRANSPARENT_ID:
+@@ -125,10 +126,18 @@
+     const float3 sheen_N = safe_normalize(mix(N, coat_normal, saturatef(coat_weight)));
+ 
+     const Spectrum closure_weight = sheen_weight * rgb_to_spectrum(sheen_tint) * weight;
+-    const Spectrum albedo = bsdf_sheen_setup(kg, sd, closure_weight, sheen_N, sheen_roughness);
++    if (data.sheen_charlie) {
++      /* MaterialX layering: the base keeps 1 - weight * albedo, not tinted. */
++      const float albedo = bsdf_sheen_charlie_setup(
++          kg, sd, closure_weight, sheen_N, sheen_roughness);
++      weight = closure_layering_weight(weight * fminf(sheen_weight * albedo, 1.0f), weight);
++    }
++    else {
++      const Spectrum albedo = bsdf_sheen_setup(kg, sd, closure_weight, sheen_N, sheen_roughness);
+ 
+-    /* Attenuate lower layers */
+-    weight = closure_layering_weight(albedo, weight);
++      /* Attenuate lower layers */
++      weight = closure_layering_weight(albedo, weight);
++    }
+   }
+ 
+   /* Second layer: Coat */
+@@ -821,6 +830,17 @@
+       bsdf_sheen_setup(kg, sd, weight, N, roughness);
+       break;
+     }
++    case CLOSURE_BSDF_SHEEN_CHARLIE_ID: {
++      const ccl_global SVMNodeSimpleBsdfData &bsdf_data = svm_node_get<SVMNodeSimpleBsdfData>(
++          kg, &offset);
++      float3 N = stack_load_float3_default(stack, bsdf_data.normal_offset, sd->N);
++      N = safe_normalize_fallback(N, sd->N);
++
++      const Spectrum weight = closure_weight * mix_weight;
++      const float roughness = saturatef(stack_load(stack, bsdf_data.param1));
++      bsdf_sheen_charlie_setup(kg, sd, weight, N, roughness);
++      break;
++    }
+     case CLOSURE_BSDF_GLOSSY_TOON_ID:
+     case CLOSURE_BSDF_DIFFUSE_TOON_ID: {
+       const ccl_global SVMNodeToonBsdfData &bsdf_data = svm_node_get<SVMNodeToonBsdfData>(kg,
+diff --git a/src/kernel/svm/node_types.h b/src/kernel/svm/node_types.h
+--- a/src/kernel/svm/node_types.h
++++ b/src/kernel/svm/node_types.h
+@@ -1179,7 +1179,8 @@
+   SVMStackOffset normal_offset;
+   SVMStackOffset tangent_offset;
+   SVMStackOffset coat_normal_offset;
+-  uint8_t _pad[1];
++  /* Sheen: 0 microfiber (Zeltner), 1 Conty-Kulla as in MaterialX standard_surface. */
++  uint8_t sheen_charlie;
+   /* Specular. */
+   SVMInputFloat3 specular_tint;
+   SVMInputFloat specular_ior_level;
+diff --git a/src/kernel/svm/types.h b/src/kernel/svm/types.h
+--- a/src/kernel/svm/types.h
++++ b/src/kernel/svm/types.h
+@@ -509,6 +509,7 @@
+   CLOSURE_BSDF_BURLEY_ID,
+   CLOSURE_BSDF_DIFFUSE_RAMP_ID,
+   CLOSURE_BSDF_SHEEN_ID,
++  CLOSURE_BSDF_SHEEN_CHARLIE_ID,
+   CLOSURE_BSDF_DIFFUSE_TOON_ID,
+   CLOSURE_BSDF_TRANSLUCENT_ID,
+ 
+diff --git a/src/kernel/types.h b/src/kernel/types.h
+--- a/src/kernel/types.h
++++ b/src/kernel/types.h
+@@ -1391,7 +1391,7 @@
+   int ggx_gen_schlick_ior_s;
+   int ggx_gen_schlick_s;
+   int thin_film_table;
+-  int pad2;
++  int sheen_charlie_E;
+ };
+ static_assert_align(KernelTables, 16);
+ 
+diff --git a/src/scene/shader_nodes.cpp b/src/scene/shader_nodes.cpp
+--- a/src/scene/shader_nodes.cpp
++++ b/src/scene/shader_nodes.cpp
+@@ -2605,6 +2605,7 @@
+   static NodeEnum distribution_enum;
+   distribution_enum.insert("ashikhmin", CLOSURE_BSDF_ASHIKHMIN_VELVET_ID);
+   distribution_enum.insert("microfiber", CLOSURE_BSDF_SHEEN_ID);
++  distribution_enum.insert("charlie", CLOSURE_BSDF_SHEEN_CHARLIE_ID);
+   SOCKET_ENUM(distribution, "Distribution", distribution_enum, CLOSURE_BSDF_SHEEN_ID);
+ 
+   SOCKET_OUT_CLOSURE(BSDF, "BSDF");
+@@ -2688,6 +2689,15 @@
+               subsurface_method_enum,
+               CLOSURE_BSSRDF_RANDOM_WALK_ID);
+ 
++  /* Microfiber is Blender's; charlie is the sheen of MaterialX standard_surface. */
++  static NodeEnum sheen_distribution_enum;
++  sheen_distribution_enum.insert("microfiber", CLOSURE_BSDF_SHEEN_ID);
++  sheen_distribution_enum.insert("charlie", CLOSURE_BSDF_SHEEN_CHARLIE_ID);
++  SOCKET_ENUM(sheen_distribution,
++              "Sheen Distribution",
++              sheen_distribution_enum,
++              CLOSURE_BSDF_SHEEN_ID);
++
+   SOCKET_IN_COLOR(base_color, "Base Color", make_float3(0.8f, 0.8f, 0.8f))
+   SOCKET_IN_FLOAT(metallic, "Metallic", 0.0f);
+   SOCKET_IN_FLOAT(roughness, "Roughness", 0.5f);
+@@ -2906,6 +2916,7 @@
+           .normal_offset = compiler.input_link("Normal"),
+           .tangent_offset = tangent_offset,
+           .coat_normal_offset = compiler.input_link("Coat Normal"),
++          .sheen_charlie = uint8_t(sheen_distribution == CLOSURE_BSDF_SHEEN_CHARLIE_ID),
+           /* Specular. */
+           .specular_tint = compiler.input_float3("Specular Tint"),
+           .specular_ior_level = compiler.input_float("Specular IOR Level"),
+diff --git a/src/scene/shader_nodes.h b/src/scene/shader_nodes.h
+--- a/src/scene/shader_nodes.h
++++ b/src/scene/shader_nodes.h
+@@ -563,6 +563,7 @@
+   NODE_SOCKET_API(float, alpha)
+   NODE_SOCKET_API(float, diffuse_roughness)
+   NODE_SOCKET_API(ClosureType, subsurface_method)
++  NODE_SOCKET_API(ClosureType, sheen_distribution)
+   NODE_SOCKET_API(float, subsurface_weight)
+   NODE_SOCKET_API(float3, subsurface_radius)
+   NODE_SOCKET_API(float, subsurface_scale)
+diff --git a/src/scene/shader.cpp b/src/scene/shader.cpp
+--- a/src/scene/shader.cpp
++++ b/src/scene/shader.cpp
+@@ -726,6 +726,7 @@
+   ktables->ggx_glass_inv_E = ensure_bsdf_table(dscene, scene, table_ggx_glass_inv_E);
+   ktables->ggx_glass_inv_Eavg = ensure_bsdf_table(dscene, scene, table_ggx_glass_inv_Eavg);
+   ktables->sheen_ltc = ensure_bsdf_table(dscene, scene, table_sheen_ltc);
++  ktables->sheen_charlie_E = ensure_bsdf_table(dscene, scene, table_sheen_charlie_E);
+   ktables->ggx_gen_schlick_ior_s = ensure_bsdf_table(dscene, scene, table_ggx_gen_schlick_ior_s);
+   ktables->ggx_gen_schlick_s = ensure_bsdf_table(dscene, scene, table_ggx_gen_schlick_s);
+ 
+diff --git a/src/scene/shader.tables b/src/scene/shader.tables
+--- a/src/scene/shader.tables
++++ b/src/scene/shader.tables
+@@ -4968,3 +4968,40 @@
+ };
+ 
+ CCL_NAMESPACE_END
++
++/* Directional albedo of the Conty-Kulla ("Charlie") sheen of MaterialX sheen_bsdf, as a function of
++ * cos(theta) (32 columns, 0 to 1) and roughness (32 rows, 0 to 1). Computed by numerical integration. */
++static const float table_sheen_charlie_E[1024] = {
++  1.000000f, 1.000000f, 1.000000f, 0.770903f, 0.419778f, 0.223659f, 0.115754f, 0.057870f, 0.027814f, 0.012793f, 0.005606f, 0.002330f, 0.000913f, 0.000336f, 0.000115f, 0.000037f, 0.000011f, 0.000003f, 0.000001f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f, 0.000000f,
++  1.000000f, 1.000000f, 1.000000f, 0.954545f, 0.754916f, 0.598988f, 0.475352f, 0.376529f, 0.297234f, 0.233545f, 0.182441f, 0.141547f, 0.108955f, 0.083117f, 0.062767f, 0.046860f, 0.034539f, 0.025091f, 0.017932f, 0.012579f, 0.008638f, 0.005787f, 0.003767f, 0.002370f, 0.001430f, 0.000821f, 0.000441f, 0.000217f, 0.000095f, 0.000034f, 0.000009f, 0.000001f,
++  1.000000f, 1.000000f, 1.000000f, 0.864118f, 0.730238f, 0.619834f, 0.527179f, 0.448570f, 0.381411f, 0.323783f, 0.274205f, 0.231502f, 0.194715f, 0.163049f, 0.135835f, 0.112501f, 0.092555f, 0.075569f, 0.061169f, 0.049026f, 0.038850f, 0.030385f, 0.023402f, 0.017699f, 0.013095f, 0.009432f, 0.006565f, 0.004369f, 0.002732f, 0.001554f, 0.000749f, 0.000238f,
++  1.000000f, 1.000000f, 0.924631f, 0.797811f, 0.694169f, 0.606777f, 0.531710f, 0.466453f, 0.409261f, 0.358855f, 0.314257f, 0.274695f, 0.239543f, 0.208285f, 0.180487f, 0.155776f, 0.133833f, 0.114379f, 0.097166f, 0.081976f, 0.068614f, 0.056905f, 0.046690f, 0.037825f, 0.030180f, 0.023636f, 0.018083f, 0.013421f, 0.009558f, 0.006408f, 0.003894f, 0.001942f,
++  1.000000f, 0.987623f, 0.853549f, 0.749548f, 0.663554f, 0.590149f, 0.526279f, 0.469999f, 0.419968f, 0.375211f, 0.334987f, 0.298714f, 0.265925f, 0.236237f, 0.209329f, 0.184927f, 0.162799f, 0.142741f, 0.124574f, 0.108139f, 0.093296f, 0.079918f, 0.067891f, 0.057110f, 0.047481f, 0.038917f, 0.031337f, 0.024668f, 0.018842f, 0.013794f, 0.009465f, 0.005801f,
++  1.000000f, 0.916382f, 0.802088f, 0.712825f, 0.638483f, 0.574534f, 0.518437f, 0.468578f, 0.423852f, 0.383455f, 0.346783f, 0.313362f, 0.282815f, 0.254833f, 0.229159f, 0.205576f, 0.183900f, 0.163970f, 0.145646f, 0.128806f, 0.113339f, 0.099148f, 0.086145f, 0.074251f, 0.063392f, 0.053504f, 0.044524f, 0.036397f, 0.029071f, 0.022498f, 0.016633f, 0.011434f,
++  1.000000f, 0.863366f, 0.762755f, 0.683834f, 0.617792f, 0.560688f, 0.510317f, 0.465281f, 0.424628f, 0.387665f, 0.353875f, 0.322853f, 0.294278f, 0.267889f, 0.243469f, 0.220836f, 0.199835f, 0.180333f, 0.162215f, 0.145378f, 0.129734f, 0.115202f, 0.101711f, 0.089197f, 0.077601f, 0.066870f, 0.056956f, 0.047815f, 0.039406f, 0.031690f, 0.024633f, 0.018202f,
++  0.971706f, 0.822099f, 0.731533f, 0.660288f, 0.600471f, 0.548563f, 0.502592f, 0.461317f, 0.423887f, 0.389691f, 0.358269f, 0.329265f, 0.302397f, 0.277435f, 0.254189f, 0.232501f, 0.212236f, 0.193280f, 0.175533f, 0.158906f, 0.143324f, 0.128719f, 0.115030f, 0.102202f, 0.090187f, 0.078941f, 0.068423f, 0.058596f, 0.049427f, 0.040885f, 0.032940f, 0.025567f,
++  0.925626f, 0.788918f, 0.706049f, 0.640732f, 0.585766f, 0.537941f, 0.495464f, 0.457204f, 0.422390f, 0.390468f, 0.361022f, 0.333729f, 0.308337f, 0.284637f, 0.262460f, 0.241665f, 0.222131f, 0.203755f, 0.186449f, 0.170135f, 0.154746f, 0.140223f, 0.126511f, 0.113564f, 0.101339f, 0.089797f, 0.078904f, 0.068628f, 0.058941f, 0.049814f, 0.041225f, 0.033152f,
++  0.888155f, 0.761574f, 0.684794f, 0.624199f, 0.573123f, 0.528595f, 0.488961f, 0.453175f, 0.420527f, 0.390506f, 0.362731f, 0.336904f, 0.312794f, 0.290210f, 0.268998f, 0.249027f, 0.230188f, 0.212389f, 0.195548f, 0.179596f, 0.164471f, 0.150119f, 0.136493f, 0.123550f, 0.111252f, 0.099564f, 0.088457f, 0.077900f, 0.067870f, 0.058343f, 0.049297f, 0.040712f,
++  0.857018f, 0.738601f, 0.666762f, 0.610018f, 0.562131f, 0.520324f, 0.483049f, 0.449331f, 0.418507f, 0.390100f, 0.363755f, 0.339197f, 0.316208f, 0.294613f, 0.274268f, 0.255052f, 0.236865f, 0.219621f, 0.203244f, 0.187671f, 0.172845f, 0.158717f, 0.145243f, 0.132383f, 0.120103f, 0.108372f, 0.097162f, 0.086446f, 0.076202f, 0.066409f, 0.057048f, 0.048100f,
++  0.830690f, 0.718996f, 0.651246f, 0.597705f, 0.552483f, 0.512960f, 0.477676f, 0.445712f, 0.416445f, 0.389426f, 0.364319f, 0.340868f, 0.318867f, 0.298152f, 0.278588f, 0.260062f, 0.242480f, 0.225761f, 0.209835f, 0.194643f, 0.180132f, 0.166255f, 0.152971f, 0.140246f, 0.128045f, 0.116341f, 0.105106f, 0.094318f, 0.083954f, 0.073996f, 0.064426f, 0.055227f,
++  0.808109f, 0.702047f, 0.637740f, 0.586904f, 0.543942f, 0.506364f, 0.472784f, 0.442329f, 0.414407f, 0.388593f, 0.364570f, 0.342092f, 0.320967f, 0.301039f, 0.282181f, 0.264285f, 0.247262f, 0.231036f, 0.215542f, 0.200723f, 0.186529f, 0.172916f, 0.159847f, 0.147287f, 0.135205f, 0.123575f, 0.112372f, 0.101573f, 0.091159f, 0.081110f, 0.071412f, 0.062047f,
++  0.788509f, 0.687235f, 0.625865f, 0.577346f, 0.536326f, 0.500426f, 0.468319f, 0.439175f, 0.412428f, 0.387671f, 0.364602f, 0.342989f, 0.322646f, 0.303425f, 0.285206f, 0.267885f, 0.251379f, 0.235615f, 0.220530f, 0.206071f, 0.192190f, 0.178846f, 0.166003f, 0.153627f, 0.141691f, 0.130168f, 0.119034f, 0.108270f, 0.097854f, 0.087771f, 0.078005f, 0.068540f,
++  0.771322f, 0.674169f, 0.615336f, 0.568824f, 0.529490f, 0.495051f, 0.464234f, 0.436240f, 0.410526f, 0.386705f, 0.364484f, 0.343642f, 0.324001f, 0.305419f, 0.287781f, 0.270988f, 0.254959f, 0.239625f, 0.224927f, 0.210812f, 0.197236f, 0.184159f, 0.171546f, 0.159366f, 0.147591f, 0.136196f, 0.125160f, 0.114461f, 0.104082f, 0.094005f, 0.084216f, 0.074701f,
++  0.756120f, 0.662551f, 0.605931f, 0.561173f, 0.523318f, 0.490164f, 0.460483f, 0.433507f, 0.408711f, 0.385723f, 0.364261f, 0.344112f, 0.325104f, 0.307102f, 0.289994f, 0.273685f, 0.258098f, 0.243166f, 0.228831f, 0.215045f, 0.201763f, 0.188947f, 0.176564f, 0.164584f, 0.152980f, 0.141728f, 0.130807f, 0.120197f, 0.109880f, 0.099841f, 0.090063f, 0.080535f,
++  0.742571f, 0.652148f, 0.597474f, 0.554264f, 0.517717f, 0.485701f, 0.457031f, 0.430961f, 0.406986f, 0.384744f, 0.363965f, 0.344441f, 0.326009f, 0.308535f, 0.291912f, 0.276049f, 0.260871f, 0.246314f, 0.232322f, 0.218846f, 0.205846f, 0.193284f, 0.181128f, 0.169349f, 0.157921f, 0.146821f, 0.136027f, 0.125521f, 0.115286f, 0.105306f, 0.095567f, 0.086054f,
++  0.730414f, 0.642774f, 0.589827f, 0.547993f, 0.512610f, 0.481610f, 0.453843f, 0.428586f, 0.405349f, 0.383781f, 0.363620f, 0.344664f, 0.326755f, 0.309764f, 0.293587f, 0.278136f, 0.263338f, 0.249131f, 0.235460f, 0.222280f, 0.209549f, 0.197232f, 0.185298f, 0.173718f, 0.162467f, 0.151523f, 0.140865f, 0.130474f, 0.120335f, 0.110431f, 0.100748f, 0.091274f,
++  0.719441f, 0.634281f, 0.582877f, 0.542272f, 0.507933f, 0.477846f, 0.450892f, 0.426369f, 0.403799f, 0.382841f, 0.363242f, 0.344804f, 0.327374f, 0.310826f, 0.295060f, 0.279991f, 0.265546f, 0.251666f, 0.238298f, 0.225396f, 0.212923f, 0.200842f, 0.189122f, 0.177738f, 0.166664f, 0.155877f, 0.145359f, 0.135091f, 0.125056f, 0.115240f, 0.105629f, 0.096209f,
++  0.709485f, 0.626549f, 0.576530f, 0.537032f, 0.503634f, 0.474371f, 0.448153f, 0.424295f, 0.402331f, 0.381930f, 0.362843f, 0.344879f, 0.327889f, 0.311750f, 0.296364f, 0.281648f, 0.267533f, 0.253959f, 0.240875f, 0.228238f, 0.216009f, 0.204154f, 0.192643f, 0.181449f, 0.170549f, 0.159920f, 0.149544f, 0.139403f, 0.129479f, 0.119760f, 0.110230f, 0.100877f,
++  0.700408f, 0.619477f, 0.570710f, 0.532214f, 0.499668f, 0.471154f, 0.445605f, 0.422352f, 0.400941f, 0.381049f, 0.362432f, 0.344904f, 0.328319f, 0.312559f, 0.297525f, 0.283138f, 0.269330f, 0.256043f, 0.243227f, 0.230840f, 0.218844f, 0.207205f, 0.195895f, 0.184886f, 0.174157f, 0.163684f, 0.153451f, 0.143438f, 0.133630f, 0.124012f, 0.114572f, 0.105295f,
++  0.692097f, 0.612984f, 0.565353f, 0.527768f, 0.495998f, 0.468165f, 0.443227f, 0.420528f, 0.399625f, 0.380200f, 0.362016f, 0.344890f, 0.328680f, 0.313269f, 0.298563f, 0.284483f, 0.270963f, 0.257945f, 0.245382f, 0.233232f, 0.221457f, 0.210025f, 0.198907f, 0.188078f, 0.177515f, 0.167197f, 0.157104f, 0.147221f, 0.137530f, 0.128019f, 0.118673f, 0.109479f,
++  0.684458f, 0.607000f, 0.560405f, 0.523651f, 0.492591f, 0.465383f, 0.441005f, 0.418815f, 0.398378f, 0.379384f, 0.361599f, 0.344846f, 0.328983f, 0.313898f, 0.299497f, 0.285704f, 0.272453f, 0.259689f, 0.247364f, 0.235437f, 0.223873f, 0.212639f, 0.201706f, 0.191051f, 0.180649f, 0.170481f, 0.160529f, 0.150774f, 0.141202f, 0.131799f, 0.122551f, 0.113445f,
++  0.677411f, 0.601467f, 0.555820f, 0.519829f, 0.489420f, 0.462786f, 0.438923f, 0.417202f, 0.397196f, 0.378600f, 0.361185f, 0.344777f, 0.329237f, 0.314455f, 0.300340f, 0.286815f, 0.273817f, 0.261292f, 0.249192f, 0.237478f, 0.226114f, 0.215069f, 0.204314f, 0.193825f, 0.183581f, 0.173560f, 0.163744f, 0.154117f, 0.144664f, 0.135370f, 0.126222f, 0.117207f,
++  0.670889f, 0.596334f, 0.551559f, 0.516270f, 0.486460f, 0.460356f, 0.436969f, 0.415682f, 0.396075f, 0.377847f, 0.360776f, 0.344689f, 0.329451f, 0.314953f, 0.301104f, 0.287831f, 0.275071f, 0.262771f, 0.250885f, 0.239372f, 0.228198f, 0.217333f, 0.206749f, 0.196422f, 0.186329f, 0.176450f, 0.166769f, 0.157268f, 0.147932f, 0.138747f, 0.129700f, 0.120779f,
++  0.664835f, 0.591560f, 0.547590f, 0.512947f, 0.483692f, 0.458077f, 0.435131f, 0.414246f, 0.395009f, 0.377126f, 0.360375f, 0.344588f, 0.329631f, 0.315398f, 0.301800f, 0.288764f, 0.276228f, 0.264140f, 0.252455f, 0.241134f, 0.230142f, 0.219449f, 0.209029f, 0.198856f, 0.188910f, 0.179170f, 0.169620f, 0.160242f, 0.151022f, 0.141946f, 0.133000f, 0.124174f,
++  0.659199f, 0.587108f, 0.543881f, 0.509838f, 0.481097f, 0.455936f, 0.433400f, 0.412889f, 0.393997f, 0.376433f, 0.359981f, 0.344475f, 0.329782f, 0.315797f, 0.302435f, 0.289622f, 0.277298f, 0.265411f, 0.253917f, 0.242778f, 0.231959f, 0.221431f, 0.211167f, 0.201143f, 0.191338f, 0.181734f, 0.172311f, 0.163054f, 0.153948f, 0.144979f, 0.136135f, 0.127403f,
++  0.653940f, 0.582945f, 0.540409f, 0.506922f, 0.478659f, 0.453921f, 0.431766f, 0.411604f, 0.393034f, 0.375770f, 0.359597f, 0.344353f, 0.329908f, 0.316158f, 0.303017f, 0.290414f, 0.278290f, 0.266594f, 0.255282f, 0.244315f, 0.233661f, 0.223291f, 0.213177f, 0.203296f, 0.193628f, 0.184153f, 0.174855f, 0.165715f, 0.156721f, 0.147859f, 0.139115f, 0.130477f,
++  0.649021f, 0.579045f, 0.537150f, 0.504183f, 0.476364f, 0.452021f, 0.430222f, 0.410386f, 0.392117f, 0.375133f, 0.359223f, 0.344226f, 0.330013f, 0.316483f, 0.303551f, 0.291148f, 0.279213f, 0.267697f, 0.256558f, 0.245756f, 0.235259f, 0.225039f, 0.215069f, 0.205327f, 0.195790f, 0.186442f, 0.177263f, 0.168239f, 0.159354f, 0.150596f, 0.141951f, 0.133408f,
++  0.644408f, 0.575383f, 0.534087f, 0.501603f, 0.474200f, 0.450225f, 0.428760f, 0.409229f, 0.391243f, 0.374522f, 0.358859f, 0.344094f, 0.330101f, 0.316779f, 0.304044f, 0.291829f, 0.280074f, 0.268729f, 0.257753f, 0.247109f, 0.236763f, 0.226687f, 0.216855f, 0.207245f, 0.197836f, 0.188609f, 0.179547f, 0.170634f, 0.161857f, 0.153200f, 0.144653f, 0.136203f,
++  0.640075f, 0.571937f, 0.531201f, 0.499170f, 0.472156f, 0.448527f, 0.427374f, 0.408130f, 0.390409f, 0.373936f, 0.358505f, 0.343959f, 0.330173f, 0.317047f, 0.304500f, 0.292462f, 0.280878f, 0.269696f, 0.258877f, 0.248382f, 0.238179f, 0.228241f, 0.218542f, 0.209060f, 0.199773f, 0.190664f, 0.181715f, 0.172911f, 0.164238f, 0.155682f, 0.147230f, 0.138871f,
++  0.635996f, 0.568688f, 0.528477f, 0.496871f, 0.470223f, 0.446918f, 0.426059f, 0.407084f, 0.389613f, 0.373373f, 0.358161f, 0.343822f, 0.330232f, 0.317292f, 0.304922f, 0.293054f, 0.281631f, 0.270605f, 0.259934f, 0.249582f, 0.239517f, 0.229711f, 0.220139f, 0.210779f, 0.201611f, 0.192615f, 0.183776f, 0.175078f, 0.166506f, 0.158048f, 0.149690f, 0.141421f
++};

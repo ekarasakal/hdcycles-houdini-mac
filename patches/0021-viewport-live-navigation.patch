@@ -1,0 +1,174 @@
+Summary: The viewport image follows camera drags live (about 10 images a second).
+Show images while the viewport camera moves.
+
+Hydra resets the session on every mouse move. Each reset canceled the quick low resolution pass
+before it reached the display, so a drag showed about 2 images a second. A viewport reset now
+lets the first pass after the previous reset finish and update the display when it started less
+than 0.25 s ago (PathTrace::cancel(let_first_pass_finish)); the reset is applied before the next
+work. husk and other background renders cancel as before.
+
+The low resolution upscale for the output driver reuses its buffer instead of allocating and
+clearing a tile of floats on every update, and copies one and four channel pixels directly.
+
+--- a/src/integrator/path_trace_tile.cpp
++++ b/src/integrator/path_trace_tile.cpp
+@@ -12,6 +12,7 @@
+ #include "util/tbb.h"
+ 
+ #include <cstring>
++#include <memory>
+ 
+ CCL_NAMESPACE_BEGIN
+ 
+@@ -84,20 +85,48 @@
+     return path_trace_.get_render_tile_pixels(pass_accessor, destination);
+   }
+ 
+-  /* Sized for the whole tile: the accessor never writes more than that. */
+-  vector<float> low(size_t(size.x) * size.y * num_channels);
+-  const PassAccessor::Destination destination(low.data(), num_channels);
++  /* Sized for the whole tile: the accessor never writes more than that. Kept between calls and
++   * not cleared, as zeroing a tile of floats on every display update costs more than the copy. */
++  static thread_local std::unique_ptr<float[]> low_storage;
++  static thread_local size_t low_capacity = 0;
++  const size_t need = size_t(size.x) * size.y * num_channels;
++  if (need > low_capacity) {
++    low_storage.reset(new float[need]);
++    low_capacity = need;
++  }
++  float *const low = low_storage.get();
++  const PassAccessor::Destination destination(low, num_channels);
+   if (!path_trace_.get_render_tile_pixels(pass_accessor, destination)) {
+     return false;
+   }
+   const int2 out = size;
++  /* Source column of each output column, the same for every row. */
++  vector<int> src_x(out.x);
++  for (int x = 0; x < out.x; ++x) {
++    src_x[x] = min(have.x - 1, int(int64_t(x) * have.x / out.x)) * num_channels;
++  }
+   parallel_for(0, out.y, [&](const int y) {
+     const int sy = min(have.y - 1, int(int64_t(y) * have.y / out.y));
+-    const float *row = low.data() + size_t(sy) * have.x * num_channels;
++    const float *row = low + size_t(sy) * have.x * num_channels;
+     float *dst = pixels + size_t(y) * out.x * num_channels;
+-    for (int x = 0; x < out.x; ++x, dst += num_channels) {
+-      const int sx = min(have.x - 1, int(int64_t(x) * have.x / out.x));
+-      memcpy(dst, row + size_t(sx) * num_channels, sizeof(float) * num_channels);
++    if (num_channels == 1) {
++      for (int x = 0; x < out.x; ++x) {
++        dst[x] = row[src_x[x]];
++      }
++    }
++    else if (num_channels == 4) {
++      for (int x = 0; x < out.x; ++x, dst += 4) {
++        const float *src = row + src_x[x];
++        dst[0] = src[0];
++        dst[1] = src[1];
++        dst[2] = src[2];
++        dst[3] = src[3];
++      }
++    }
++    else {
++      for (int x = 0; x < out.x; ++x, dst += num_channels) {
++        memcpy(dst, row + src_x[x], sizeof(float) * num_channels);
++      }
+     }
+   });
+   return true;
+--- a/src/integrator/path_trace.cpp
++++ b/src/integrator/path_trace.cpp
+@@ -140,6 +140,11 @@
+   render_state_.tile_written = false;
+ 
+   did_draw_after_reset_ = false;
++
++  if (reset_rendering) {
++    const thread_scoped_lock lock(render_cancel_.mutex);
++    render_cancel_.displayed_since_reset = false;
++  }
+ }
+ 
+ void PathTrace::device_free()
+@@ -168,6 +173,7 @@
+       return;
+     }
+     render_cancel_.is_rendering = true;
++    render_cancel_.work_start_time = time_dt();
+   }
+ 
+   render_pipeline(render_work);
+@@ -801,6 +807,11 @@
+     output_driver_->update_render_tile(tile);
+   }
+ 
++  {
++    const thread_scoped_lock lock(render_cancel_.mutex);
++    render_cancel_.displayed_since_reset = true;
++  }
++
+   if (display_) {
+     Device *const device = (big_tile_denoise_work_ && render_state_.has_denoised_result) ?
+                                big_tile_denoise_work_->get_device() :
+@@ -956,10 +967,20 @@
+    * so that we never hold scene and full-frame buffer in memory at the same time). */
+ }
+ 
+-void PathTrace::cancel()
++void PathTrace::cancel(const bool let_first_pass_finish)
+ {
+   thread_scoped_lock lock(render_cancel_.mutex);
+ 
++  /* A quick first pass after a reset is about to be shown: let it finish. The pending reset is
++   * applied before the next work. */
++  constexpr double kFirstPassMaxTime = 0.25;
++  if (let_first_pass_finish && render_cancel_.is_rendering &&
++      !render_cancel_.displayed_since_reset &&
++      time_dt() - render_cancel_.work_start_time < kFirstPassMaxTime)
++  {
++    return;
++  }
++
+   /* With interactive denoisers like DLSS always render 1 complete sample,
+    * otherwise interactivity becomes bad. Otherwise cancel immediately so
+    * the main thread isn't blocked. */
+--- a/src/integrator/path_trace.h
++++ b/src/integrator/path_trace.h
+@@ -121,8 +121,12 @@
+    * Used in cases like reset of render session.
+    *
+    * This is a blocking call, which returns as soon as there is no running `render_samples()` call.
+-   */
+-  void cancel();
++   *
++   * With let_first_pass_finish, used for viewport resets, the first work after the previous reset
++   * is not canceled when it has not been shown yet and started recently: the call returns at
++   * once and the work finishes and updates the display. Otherwise a viewport that resets on every
++   * mouse move (as Hydra hosts do) cancels every pass and shows nothing while navigating. */
++  void cancel(bool let_first_pass_finish = false);
+ 
+   /* Copy an entire render buffer to/from the path trace. */
+ 
+@@ -353,6 +357,11 @@
+     /* Indicates whether rendering is requested to be canceled by `cancel()`. */
+     bool is_requested = false;
+ 
++    /* Start time of the on-going work, and whether the display was updated since the last reset
++     * of the render buffers. */
++    double work_start_time = 0.0;
++    bool displayed_since_reset = true;
++
+     /* Synchronization between thread which does `render_samples()` and thread which does
+      * `cancel()`. */
+     thread_mutex mutex;
+--- a/src/session/session.cpp
++++ b/src/session/session.cpp
+@@ -594,7 +594,7 @@
+ 
+     scene->scene_updated_while_loading_kernels = true;
+ 
+-    path_trace_->cancel();
++    path_trace_->cancel(!params.background);
+   }
+ 
+   pause_cond_.notify_all();

@@ -1,0 +1,2081 @@
+Summary: Converts MaterialX and Karma Material Builder materials to Cycles shaders.
+Convert MaterialX networks (standard_surface, open_pbr_surface, gltf_pbr, UsdPreviewSurface, disney_principled, surface_unlit, mix, displacement and the pattern nodes) to Cycles nodes for the mtlx, kma and universal contexts. UDIM textures. Link sdr for the node definitions.
+
+diff --git a/src/cmake/Modules/FindUSDHoudini.cmake b/src/cmake/Modules/FindUSDHoudini.cmake
+index 545ff86f8..0def2844b 100644
+--- a/src/cmake/Modules/FindUSDHoudini.cmake
++++ b/src/cmake/Modules/FindUSDHoudini.cmake
+@@ -31,7 +31,7 @@ if(HOUDINI_ROOT AND EXISTS ${HOUDINI_ROOT})
+   string(REGEX MATCHALL "[0-9]+" HOUDINI_VERSION_MAJOR ${_houdini_version_major})
+ 
+   # USD
+-  set(USD_LIBRARIES hd hdsi hgi hgiGL gf arch garch plug tf trace vt work sdf cameraUtil hf pxOsd usd usdImaging usdGeom usdLux python)
++  set(USD_LIBRARIES hd hdsi hgi hgiGL gf arch garch plug tf trace vt work sdf cameraUtil hf pxOsd sdr usd usdImaging usdGeom usdLux python)
+ 
+   foreach(lib ${USD_LIBRARIES})
+     find_library(_pxr_library NAMES pxr_${lib} PATHS ${_library_dir} NO_DEFAULT_PATH)
+diff --git a/src/hydra/CMakeLists.txt b/src/hydra/CMakeLists.txt
+index 29a49d624..e751c6a34 100644
+--- a/src/hydra/CMakeLists.txt
++++ b/src/hydra/CMakeLists.txt
+@@ -32,6 +32,7 @@ set(SRC_HD_CYCLES_HEADERS
+   instancer.h
+   light.h
+   material.h
++  materialx.h
+   mesh.h
+   node_util.h
+   output_driver.h
+@@ -53,6 +54,7 @@ set(SRC_HD_CYCLES
+   instancer.cpp
+   light.cpp
+   material.cpp
++  materialx.cpp
+   mesh.cpp
+   node_util.cpp
+   output_driver.cpp
+diff --git a/src/hydra/material.cpp b/src/hydra/material.cpp
+index 46c7682d0..8b7a05cdb 100644
+--- a/src/hydra/material.cpp
++++ b/src/hydra/material.cpp
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: Apache-2.0 */
+ 
+ #include "hydra/material.h"
++#include "hydra/materialx.h"
+ #include "hydra/node_util.h"
+ #include "hydra/session.h"
+ #include "hydra/util.h"
+@@ -72,20 +73,6 @@ TF_DEFINE_PRIVATE_TOKENS(CyclesMaterialTokens,
+ );
+ // clang-format on
+ 
+-/* Convert a USD color space to a Cycles one. An empty color space is detected from the image. */
+-static std::string CyclesColorSpace(const std::string &space)
+-{
+-  if (space == "raw" || space == "data" || space == "identity" || space == "lin_rec709" ||
+-      space == "lin_rec709_scene")
+-  {
+-    return "data";
+-  }
+-  if (space == "sRGB" || space == "srgb_texture" || space == "srgb_rec709_scene") {
+-    return "__builtin_srgb";
+-  }
+-  return std::string();
+-}
+-
+ /* Simple class to handle remapping of USDPreviewSurface nodes and parameters to Cycles
+  * equivalents. */
+ class UsdToCyclesMapping {
+@@ -327,21 +314,43 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
+     const HdContainerDataSourceHandle &primDs = prim.dataSource;
+ 
+     HdMaterialSchema matSchema = HdMaterialSchema::GetFromParent(primDs);
+-    /* Prefer cycles network if it exists, otherwise use universal network. */
++    /* Prefer cycles network if it exists, then MaterialX, then the universal network. */
+     HdMaterialNetworkSchema network = matSchema.GetMaterialNetwork(CyclesMaterialTokens->cycles);
++    const bool hasCyclesNetwork = bool(network);
+     if (!network) {
+       network = matSchema.GetMaterialNetwork();
+     }
+ 
++    unique_ptr<ShaderGraph> materialXGraph;
++    bool hasDisplacement = false;
++    if (!hasCyclesNetwork) {
++      const TfToken contexts[] = {TfToken("mtlx"), TfToken("kma"), TfToken()};
++      for (const TfToken &context : contexts) {
++        HdMaterialNetworkSchema materialX = context.IsEmpty() ?
++                                                network :
++                                                matSchema.GetMaterialNetwork(context);
++        if (materialX && IsMaterialXNetwork(materialX)) {
++          materialXGraph = BuildMaterialXGraph(materialX, id, &hasDisplacement);
++          if (materialXGraph) {
++            break;
++          }
++        }
++      }
++    }
++
+     const SceneLock lock(renderParam);
+ 
+-    if (network && !_nodes.empty() && !dirtyResource && !_hasHelperNodes) {
++    if (!materialXGraph && network && !_nodes.empty() && !dirtyResource && !_hasHelperNodes) {
+       UpdateParameters(network);
+       _shader->tag_update(lock.scene);
+     }
+     else {
+       unique_ptr<ShaderGraph> graph;
+-      if (!network) {
++      if (materialXGraph) {
++        _nodes.clear();
++        graph = std::move(materialXGraph);
++      }
++      else if (!network) {
+         TF_WARN("Could not get a material network for %s.", id.GetText());
+       }
+       else {
+@@ -364,6 +373,9 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
+         _shader = lock.scene->create_node<Shader>();
+       }
+ 
++      if (hasDisplacement) {
++        _shader->set_displacement_method(DISPLACE_BOTH);
++      }
+       _shader->set_graph(std::move(graph));
+       _shader->tag_update(lock.scene);
+     }
+@@ -450,6 +462,17 @@ void HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
+         nodeDesc.node->set(*colorspace,
+                            cyclesSpace.empty() ? ustring() : ustring(cyclesSpace));
+       }
++      if (const SocketType *tiles = nodeDesc.node->type->find_input(ustring("tiles"))) {
++        const SdfAssetPath &path = value.UncheckedGet<SdfAssetPath>();
++        array<int> tileArray;
++        for (const int tile : FindUdimTiles(path.GetResolvedPath().empty() ?
++                                                path.GetAssetPath() :
++                                                path.GetResolvedPath()))
++        {
++          tileArray.push_back_slow(tile);
++        }
++        nodeDesc.node->set(*tiles, tileArray);
++      }
+       if (nodeDesc.identifier == CyclesMaterialTokens->UsdUVTexture) {
+         /* UsdUVTexture uses the file's values as they are. */
+         if (const SocketType *alpha = nodeDesc.node->type->find_input(ustring("alpha_type"))) {
+diff --git a/src/hydra/materialx.cpp b/src/hydra/materialx.cpp
+new file mode 100644
+index 000000000..1878380c1
+--- /dev/null
++++ b/src/hydra/materialx.cpp
+@@ -0,0 +1,1891 @@
++/* SPDX-FileCopyrightText: 2026 Blender Foundation
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++#include "hydra/materialx.h"
++
++#include "scene/shader_graph.h"
++#include "scene/shader_nodes.h"
++
++#include "util/log.h"
++#include "util/path.h"
++
++#include <pxr/base/gf/vec2f.h>
++#include <pxr/base/gf/vec3f.h>
++#include <pxr/base/gf/vec4f.h>
++#include <pxr/imaging/hd/materialConnectionSchema.h>
++#include <pxr/imaging/hd/materialNodeParameterSchema.h>
++#include <pxr/imaging/hd/materialNodeSchema.h>
++#include <pxr/usd/sdf/assetPath.h>
++#include <pxr/usd/sdr/registry.h>
++
++#include <cmath>
++#include <functional>
++#include <map>
++#include <set>
++
++HDCYCLES_NAMESPACE_OPEN_SCOPE
++
++std::string CyclesColorSpace(const std::string &space)
++{
++  if (space == "raw" || space == "data" || space == "identity" || space == "lin_rec709" ||
++      space == "lin_rec709_scene")
++  {
++    return "data";
++  }
++  if (space == "sRGB" || space == "srgb_texture" || space == "srgb_rec709_scene") {
++    return "__builtin_srgb";
++  }
++  return std::string();
++}
++
++std::vector<int> FindUdimTiles(const std::string &fileName)
++{
++  std::vector<int> tiles;
++  const size_t pos = fileName.find("<UDIM>");
++  if (pos == std::string::npos) {
++    return tiles;
++  }
++  for (int tile = 1001; tile < 2000; ++tile) {
++    if (path_exists(fileName.substr(0, pos) + std::to_string(tile) + fileName.substr(pos + 6))) {
++      tiles.push_back(tile);
++    }
++  }
++  return tiles;
++}
++
++namespace {
++
++/* A constant or the output of a Cycles node, with 1 to 4 channels. */
++struct Value {
++  int n = 1;
++  float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++  /* The first three channels, constant if null. */
++  ShaderOutput *out = nullptr;
++  /* The fourth channel, constant if null. */
++  ShaderOutput *alpha = nullptr;
++
++  bool IsConstant() const
++  {
++    return !out && !alpha;
++  }
++};
++
++Value Const(const float x)
++{
++  Value value;
++  value.v[0] = x;
++  return value;
++}
++
++Value Const(const float x, const float y, const float z)
++{
++  Value value;
++  value.n = 3;
++  value.v[0] = x;
++  value.v[1] = y;
++  value.v[2] = z;
++  return value;
++}
++
++Value Output(ShaderOutput *out, const int n, ShaderOutput *alpha = nullptr)
++{
++  Value value;
++  value.n = n;
++  value.out = out;
++  value.alpha = alpha;
++  value.v[3] = 1.0f;
++  return value;
++}
++
++/* Number of channels for the type that a name starts with, 0 if it is not a type. */
++int TypeChannels(const std::string &name)
++{
++  static const std::pair<const char *, int> types[] = {{"color3", 3},
++                                                       {"color4", 4},
++                                                       {"vector2", 2},
++                                                       {"vector3", 3},
++                                                       {"vector4", 4},
++                                                       {"float", 1},
++                                                       {"integer", 1},
++                                                       {"boolean", 1},
++                                                       {"half", 1}};
++  for (const auto &type : types) {
++    if (TfStringStartsWith(name, type.first)) {
++      return type.second;
++    }
++  }
++  return 0;
++}
++
++class Converter {
++ public:
++  Converter(HdMaterialNetworkSchema network, ShaderGraph *graph, const SdfPath &id)
++      : _nodes(network.GetNodes()), _graph(graph), _id(id)
++  {
++  }
++
++  bool Surface(const TfToken &node, ShaderInput *input);
++  bool Displacement(const TfToken &node, ShaderInput *input);
++
++  /* Volume closure of the surface, if any. */
++  ShaderOutput *volume = nullptr;
++
++ private:
++  struct NodeInfo {
++    TfToken name;
++    std::string id;
++    std::string family;
++    /* Channels of the output. */
++    int n = 1;
++    HdMaterialNodeSchema schema{nullptr};
++    SdrShaderNodeConstPtr sdr = nullptr;
++  };
++
++  NodeInfo Info(const TfToken &node);
++  HdMaterialConnectionSchema Connection(const NodeInfo &node, const char *name);
++  bool Connected(const NodeInfo &node, const char *name)
++  {
++    return bool(Connection(node, name).GetUpstreamNodePath());
++  }
++  VtValue Parameter(const NodeInfo &node, const char *name);
++  std::string String(const NodeInfo &node, const char *name, const std::string &fallback = "");
++  int Int(const NodeInfo &node, const char *name, int fallback = 0);
++
++  Value Resize(const Value &value, int n);
++  /* Value of an input, with n channels unless n is 0. */
++  Value In(const NodeInfo &node, const char *name, int n, const Value &fallback = Value());
++  Value Eval(const TfToken &node, const TfToken &output);
++  Value EvalNode(const NodeInfo &node, const TfToken &output);
++
++  void Set(ShaderNode *node, const char *input, const Value &value);
++  ShaderOutput *Out(const Value &value);
++  Value Channel(const Value &value, int channel);
++  Value Combine(const std::vector<Value> &channels);
++  Value Map(int n,
++            const std::vector<Value> &args,
++            const std::function<Value(const std::vector<Value> &)> &fn);
++
++  Value Math(NodeMathType type, const Value &a, const Value &b = Value(), const Value &c = Value());
++  Value VectorMath(NodeVectorMathType type, const Value &a, const Value &b = Value());
++  Value Add(const Value &a, const Value &b);
++  Value Sub(const Value &a, const Value &b);
++  Value Mul(const Value &a, const Value &b);
++  Value Div(const Value &a, const Value &b);
++  Value Pow(const Value &a, const Value &b);
++  Value Mix(const Value &a, const Value &b, const Value &t);
++  Value Clamp(const Value &x, const Value &low, const Value &high);
++  Value Luminance(const Value &color, const Value &coefficients);
++  Value Saturate(const Value &color, const Value &amount, const Value &coefficients);
++  Value Dot(const Value &a, const Value &b);
++  Value SmoothStep(const Value &x, const Value &low, const Value &high);
++  Value Hsv(const Value &value, bool toHsv);
++  Value Rotate2d(const Value &vec, const Value &degrees);
++
++  Value TexCoord(const NodeInfo &node, const char *name = "texcoord");
++  Value Position(const std::string &space);
++  Value Normal(const std::string &space);
++  Value PositionIn(const NodeInfo &node);
++  Value Image(const NodeInfo &node, const char *file, const Value &uv, bool box, int n);
++  Value Noise(const Value &position, const NodeInfo &node, int n, bool is2d, bool fractal);
++  Value Worley(const Value &position, const Value &jitter, int style, int n, bool is2d);
++  Value Ramp(const NodeInfo &node);
++  Value NormalMap(const NodeInfo &node);
++  Value Bump(const Value &height, const Value &scale, const Value *normal);
++
++  bool StandardSurface(const NodeInfo &node, ShaderInput *input);
++  bool OpenPbr(const NodeInfo &node, ShaderInput *input);
++  bool GltfPbr(const NodeInfo &node, ShaderInput *input);
++  bool PreviewSurface(const NodeInfo &node, ShaderInput *input);
++  bool Disney(const NodeInfo &node, ShaderInput *input);
++  void SetNormal(const NodeInfo &node, const char *name, ShaderNode *bsdf, const char *input);
++  void Absorption(const Value &color, const Value &depth, const Value &weight);
++
++  template<typename T> T *Create()
++  {
++    return _graph->create_node<T>();
++  }
++
++  HdMaterialNodeContainerSchema _nodes;
++  ShaderGraph *_graph;
++  SdfPath _id;
++  std::map<std::pair<TfToken, TfToken>, Value> _values;
++  std::map<ShaderOutput *, SeparateXYZNode *> _separate;
++  std::set<std::pair<TfToken, TfToken>> _active;
++  int _surfaceDepth = 0;
++};
++
++/* Network access. */
++
++Converter::NodeInfo Converter::Info(const TfToken &node)
++{
++  NodeInfo info;
++  info.name = node;
++  info.schema = _nodes.Get(node);
++  if (!info.schema) {
++    return info;
++  }
++  if (auto ds = info.schema.GetNodeIdentifier()) {
++    info.id = ds->GetTypedValue(0.0f).GetString();
++  }
++  info.sdr = SdrRegistry::GetInstance().GetShaderNodeByIdentifier(TfToken(info.id));
++  if (info.sdr) {
++    info.family = info.sdr->GetFamily().GetString();
++  }
++  else if (TfStringStartsWith(info.id, "ND_")) {
++    const size_t end = info.id.find('_', 3);
++    info.family = info.id.substr(3, end == std::string::npos ? end : end - 3);
++  }
++
++  /* The last type in the identifier is the one of the output. */
++  std::string rest = TfStringStartsWith(info.id, "ND_") ? info.id.substr(3) : info.id;
++  if (TfStringStartsWith(rest, info.family)) {
++    rest = rest.substr(info.family.size());
++  }
++  for (const std::string &part : TfStringTokenize(rest, "_")) {
++    if (const int n = TypeChannels(part)) {
++      info.n = n;
++    }
++  }
++  const std::string &f = info.family;
++  if (f == "dotproduct" || f == "magnitude" || f == "distance" || f == "extract" ||
++      TfStringStartsWith(f, "separate") || f == "facingratio" || f == "hmtlxfacingratio")
++  {
++    info.n = 1;
++  }
++  else if (f == "ramp" || f == "ramp_gradient") {
++    info.n = 4;
++  }
++  else if (f == "latlongimage") {
++    info.n = 3;
++  }
++  return info;
++}
++
++HdMaterialConnectionSchema Converter::Connection(const NodeInfo &node, const char *name)
++{
++  if (!node.schema) {
++    return HdMaterialConnectionSchema(nullptr);
++  }
++  HdMaterialConnectionVectorSchema connections = node.schema.GetInputConnections().Get(
++      TfToken(name));
++  if (!connections || connections.GetNumElements() == 0) {
++    return HdMaterialConnectionSchema(nullptr);
++  }
++  return connections.GetElement(0);
++}
++
++VtValue Converter::Parameter(const NodeInfo &node, const char *name)
++{
++  if (node.schema) {
++    if (auto ds = node.schema.GetParameters().Get(TfToken(name)).GetValue()) {
++      const VtValue value = ds->GetValue(0.0f);
++      if (!value.IsEmpty()) {
++        return value;
++      }
++    }
++  }
++  if (node.sdr) {
++    if (SdrShaderPropertyConstPtr input = node.sdr->GetShaderInput(TfToken(name))) {
++      return input->GetDefaultValue();
++    }
++  }
++  return VtValue();
++}
++
++std::string Converter::String(const NodeInfo &node, const char *name, const std::string &fallback)
++{
++  const VtValue value = Parameter(node, name);
++  if (value.IsHolding<std::string>()) {
++    return value.UncheckedGet<std::string>();
++  }
++  if (value.IsHolding<TfToken>()) {
++    return value.UncheckedGet<TfToken>().GetString();
++  }
++  if (value.IsHolding<SdfAssetPath>()) {
++    const SdfAssetPath &path = value.UncheckedGet<SdfAssetPath>();
++    return path.GetResolvedPath().empty() ? path.GetAssetPath() : path.GetResolvedPath();
++  }
++  return fallback;
++}
++
++int Converter::Int(const NodeInfo &node, const char *name, const int fallback)
++{
++  const VtValue value = Parameter(node, name);
++  if (value.IsHolding<bool>()) {
++    return value.UncheckedGet<bool>() ? 1 : 0;
++  }
++  return VtValue::Cast<int>(value).GetWithDefault(fallback);
++}
++
++static bool ConstantFromVt(const VtValue &vt, Value *value)
++{
++  if (vt.IsHolding<bool>()) {
++    *value = Const(vt.UncheckedGet<bool>() ? 1.0f : 0.0f);
++    return true;
++  }
++  if (vt.IsHolding<GfVec2f>()) {
++    const GfVec2f &v = vt.UncheckedGet<GfVec2f>();
++    *value = Const(v[0], v[1], 0.0f);
++    value->n = 2;
++    return true;
++  }
++  if (vt.IsHolding<GfVec3f>()) {
++    const GfVec3f &v = vt.UncheckedGet<GfVec3f>();
++    *value = Const(v[0], v[1], v[2]);
++    return true;
++  }
++  if (vt.IsHolding<GfVec4f>()) {
++    const GfVec4f &v = vt.UncheckedGet<GfVec4f>();
++    *value = Const(v[0], v[1], v[2]);
++    value->n = 4;
++    value->v[3] = v[3];
++    return true;
++  }
++  const VtValue f = VtValue::Cast<float>(vt);
++  if (f.IsHolding<float>()) {
++    *value = Const(f.UncheckedGet<float>());
++    return true;
++  }
++  return false;
++}
++
++Value Converter::Resize(const Value &value, const int n)
++{
++  if (n == 0 || value.n == n) {
++    return value;
++  }
++  if (n == 1) {
++    return Channel(value, 0);
++  }
++  Value result = value;
++  result.n = n;
++  if (value.n == 1) {
++    if (!value.out) {
++      result.v[1] = result.v[2] = value.v[0];
++      result.v[3] = value.v[0];
++    }
++    else if (n == 4) {
++      result.alpha = value.out;
++    }
++    if (value.out) {
++      /* Make the conversion explicit, so channels can be separated. */
++      CombineXYZNode *const combine = Create<CombineXYZNode>();
++      for (const char *socket : {"X", "Y", "Z"}) {
++        _graph->connect(value.out, combine->input(socket));
++      }
++      result.out = combine->output("Vector");
++    }
++    return result;
++  }
++  if (n < 4) {
++    result.alpha = nullptr;
++  }
++  else {
++    result.v[3] = 1.0f;
++  }
++  return result;
++}
++
++Value Converter::In(const NodeInfo &node, const char *name, const int n, const Value &fallback)
++{
++  HdMaterialConnectionSchema connection = Connection(node, name);
++  if (auto pathDs = connection.GetUpstreamNodePath()) {
++    const auto outputDs = connection.GetUpstreamNodeOutputName();
++    return Resize(Eval(pathDs->GetTypedValue(0.0f),
++                       outputDs ? outputDs->GetTypedValue(0.0f) : TfToken("out")),
++                  n);
++  }
++  Value value;
++  if (ConstantFromVt(Parameter(node, name), &value)) {
++    return Resize(value, n);
++  }
++  return Resize(fallback, n);
++}
++
++/* Node helpers. */
++
++void Converter::Set(ShaderNode *node, const char *name, const Value &value)
++{
++  ShaderInput *const input = node->input(name);
++  if (!input) {
++    return;
++  }
++  if (value.out) {
++    const Value resized = (input->type() == SocketType::FLOAT) ? Resize(value, 1) : value;
++    _graph->connect(resized.out, input);
++    return;
++  }
++  switch (input->type()) {
++    case SocketType::FLOAT:
++      input->set(value.v[0]);
++      break;
++    case SocketType::INT:
++      input->set(int(value.v[0]));
++      break;
++    case SocketType::COLOR:
++    case SocketType::VECTOR:
++    case SocketType::POINT:
++    case SocketType::NORMAL: {
++      const Value v = Resize(value, 3);
++      input->set(make_float3(v.v[0], v.v[1], (value.n == 2) ? 0.0f : v.v[2]));
++      break;
++    }
++    default:
++      break;
++  }
++}
++
++ShaderOutput *Converter::Out(const Value &value)
++{
++  if (value.out) {
++    return value.out;
++  }
++  if (value.n == 1) {
++    ValueNode *const node = Create<ValueNode>();
++    node->set_value(value.v[0]);
++    return node->output("Value");
++  }
++  CombineXYZNode *const node = Create<CombineXYZNode>();
++  node->set_x(value.v[0]);
++  node->set_y(value.v[1]);
++  node->set_z(value.v[2]);
++  return node->output("Vector");
++}
++
++Value Converter::Channel(const Value &value, const int channel)
++{
++  if (value.n == 1) {
++    return value;
++  }
++  if (channel == 3) {
++    return value.alpha ? Output(value.alpha, 1) : Const(value.v[3]);
++  }
++  if (!value.out) {
++    return Const(value.v[channel]);
++  }
++  SeparateXYZNode *&separate = _separate[value.out];
++  if (!separate) {
++    separate = Create<SeparateXYZNode>();
++    _graph->connect(value.out, separate->input("Vector"));
++  }
++  return Output(separate->output(channel == 0 ? "X" : channel == 1 ? "Y" : "Z"), 1);
++}
++
++Value Converter::Combine(const std::vector<Value> &channels)
++{
++  if (channels.size() == 1) {
++    return channels[0];
++  }
++  Value value;
++  value.n = int(channels.size());
++  bool constant = true;
++  for (size_t i = 0; i < channels.size() && i < 3; ++i) {
++    constant &= !channels[i].out;
++    value.v[i] = channels[i].v[0];
++  }
++  if (!constant) {
++    CombineXYZNode *const combine = Create<CombineXYZNode>();
++    static const char *const sockets[] = {"X", "Y", "Z"};
++    for (size_t i = 0; i < channels.size() && i < 3; ++i) {
++      Set(combine, sockets[i], channels[i]);
++    }
++    value.out = combine->output("Vector");
++  }
++  if (channels.size() == 4) {
++    value.alpha = channels[3].out;
++    value.v[3] = channels[3].v[0];
++  }
++  return value;
++}
++
++Value Converter::Map(const int n,
++                     const std::vector<Value> &args,
++                     const std::function<Value(const std::vector<Value> &)> &fn)
++{
++  std::vector<Value> channels;
++  for (int i = 0; i < n; ++i) {
++    std::vector<Value> scalars;
++    for (const Value &arg : args) {
++      scalars.push_back(Channel(arg, i));
++    }
++    channels.push_back(fn(scalars));
++  }
++  return Combine(channels);
++}
++
++Value Converter::Math(const NodeMathType type, const Value &a, const Value &b, const Value &c)
++{
++  MathNode *const math = Create<MathNode>();
++  math->set_math_type(type);
++  Set(math, "Value1", a);
++  Set(math, "Value2", b);
++  Set(math, "Value3", c);
++  return Output(math->output("Value"), 1);
++}
++
++Value Converter::VectorMath(const NodeVectorMathType type, const Value &a, const Value &b)
++{
++  VectorMathNode *const math = Create<VectorMathNode>();
++  math->set_math_type(type);
++  const int n = std::max(a.n, b.n);
++  Set(math, "Vector1", Resize(a, std::max(a.n, 3)));
++  Set(math, "Vector2", Resize(b, std::max(b.n, 3)));
++  return Output(math->output("Vector"), n);
++}
++
++#define BINARY(NAME, SCALAR, VECTOR) \
++  Value Converter::NAME(const Value &a, const Value &b) \
++  { \
++    const int n = std::max(a.n, b.n); \
++    if (n == 1) { \
++      return Math(SCALAR, a, b); \
++    } \
++    Value result = VectorMath(VECTOR, a, b); \
++    if (n == 4) { \
++      const Value alpha = Math(SCALAR, Channel(a, 3), Channel(b, 3)); \
++      result.alpha = alpha.out; \
++    } \
++    return result; \
++  }
++
++BINARY(Add, NODE_MATH_ADD, NODE_VECTOR_MATH_ADD)
++BINARY(Sub, NODE_MATH_SUBTRACT, NODE_VECTOR_MATH_SUBTRACT)
++BINARY(Mul, NODE_MATH_MULTIPLY, NODE_VECTOR_MATH_MULTIPLY)
++BINARY(Div, NODE_MATH_DIVIDE, NODE_VECTOR_MATH_DIVIDE)
++BINARY(Pow, NODE_MATH_POWER, NODE_VECTOR_MATH_POWER)
++
++#undef BINARY
++
++Value Converter::Mix(const Value &a, const Value &b, const Value &t)
++{
++  if (t.IsConstant() && t.n == 1) {
++    if (t.v[0] == 0.0f) {
++      return Resize(a, std::max(a.n, b.n));
++    }
++    if (t.v[0] == 1.0f) {
++      return Resize(b, std::max(a.n, b.n));
++    }
++  }
++  return Add(Mul(a, Sub(Const(1.0f), t)), Mul(b, t));
++}
++
++Value Converter::Clamp(const Value &x, const Value &low, const Value &high)
++{
++  return Map(x.n, {x, low, high}, [&](const std::vector<Value> &v) {
++    return Math(NODE_MATH_MINIMUM, Math(NODE_MATH_MAXIMUM, v[0], v[1]), v[2]);
++  });
++}
++
++Value Converter::Dot(const Value &a, const Value &b)
++{
++  VectorMathNode *const math = Create<VectorMathNode>();
++  math->set_math_type(NODE_VECTOR_MATH_DOT_PRODUCT);
++  Set(math, "Vector1", a);
++  Set(math, "Vector2", b);
++  const Value result = Output(math->output("Value"), 1);
++  if (a.n == 4) {
++    return Add(result, Mul(Channel(a, 3), Channel(b, 3)));
++  }
++  return result;
++}
++
++Value Converter::Luminance(const Value &color, const Value &coefficients)
++{
++  Value rgb = Resize(color, 3);
++  Value result = Resize(Dot(rgb, coefficients), color.n);
++  if (color.n == 4) {
++    const Value alpha = Channel(color, 3);
++    result.alpha = alpha.out;
++    result.v[3] = alpha.v[0];
++  }
++  return result;
++}
++
++Value Converter::Saturate(const Value &color, const Value &amount, const Value &coefficients)
++{
++  return Mix(Luminance(color, coefficients), color, amount);
++}
++
++Value Converter::SmoothStep(const Value &x, const Value &low, const Value &high)
++{
++  return Map(x.n, {x, low, high}, [&](const std::vector<Value> &v) {
++    MapRangeNode *const node = Create<MapRangeNode>();
++    node->set_range_type(NODE_MAP_RANGE_SMOOTHSTEP);
++    Set(node, "Value", v[0]);
++    Set(node, "From Min", v[1]);
++    Set(node, "From Max", v[2]);
++    return Output(node->output("Result"), 1);
++  });
++}
++
++Value Converter::Hsv(const Value &value, const bool toHsv)
++{
++  Value result = Output(nullptr, value.n);
++  if (toHsv) {
++    SeparateColorNode *const separate = Create<SeparateColorNode>();
++    separate->set_color_type(NODE_COMBSEP_COLOR_HSV);
++    Set(separate, "Color", Resize(value, 3));
++    result = Combine({Output(separate->output("Red"), 1),
++                      Output(separate->output("Green"), 1),
++                      Output(separate->output("Blue"), 1)});
++  }
++  else {
++    CombineColorNode *const combine = Create<CombineColorNode>();
++    combine->set_color_type(NODE_COMBSEP_COLOR_HSV);
++    Set(combine, "Red", Channel(value, 0));
++    Set(combine, "Green", Channel(value, 1));
++    Set(combine, "Blue", Channel(value, 2));
++    result = Output(combine->output("Color"), 3);
++  }
++  if (value.n == 4) {
++    result.n = 4;
++    const Value alpha = Channel(value, 3);
++    result.alpha = alpha.out;
++    result.v[3] = alpha.v[0];
++  }
++  return result;
++}
++
++Value Converter::Rotate2d(const Value &vec, const Value &degrees)
++{
++  /* Clockwise, as in MaterialX. */
++  const Value angle = Math(NODE_MATH_RADIANS, degrees);
++  const Value s = Math(NODE_MATH_SINE, angle);
++  const Value c = Math(NODE_MATH_COSINE, angle);
++  const Value x = Channel(vec, 0);
++  const Value y = Channel(vec, 1);
++  return Combine({Add(Mul(c, x), Mul(s, y)), Sub(Mul(c, y), Mul(s, x))});
++}
++
++/* Geometry. */
++
++Value Converter::TexCoord(const NodeInfo &node, const char *name)
++{
++  if (Connected(node, name)) {
++    return In(node, name, 2);
++  }
++  TextureCoordinateNode *const uv = Create<TextureCoordinateNode>();
++  return Output(uv->output("UV"), 2);
++}
++
++Value Converter::Position(const std::string &space)
++{
++  if (space == "world") {
++    return Output(Create<GeometryNode>()->output("Position"), 3);
++  }
++  return Output(Create<TextureCoordinateNode>()->output("Object"), 3);
++}
++
++Value Converter::Normal(const std::string &space)
++{
++  if (space == "world") {
++    return Output(Create<GeometryNode>()->output("Normal"), 3);
++  }
++  return Output(Create<TextureCoordinateNode>()->output("Normal"), 3);
++}
++
++Value Converter::PositionIn(const NodeInfo &node)
++{
++  return Connected(node, "position") ? In(node, "position", 3) : Position("object");
++}
++
++Value Converter::Image(
++    const NodeInfo &node, const char *file, const Value &uv, const bool box, const int n)
++{
++  const std::string fileName = String(node, file);
++  if (fileName.empty()) {
++    return In(node, "default", n);
++  }
++
++  ImageTextureNode *const image = Create<ImageTextureNode>();
++  image->set_filename(ustring(fileName));
++
++  std::string space;
++  if (auto ds = node.schema.GetParameters().Get(TfToken(file)).GetColorSpace()) {
++    space = ds->GetTypedValue(0.0f).GetString();
++  }
++  if (space.empty() && n != 3 && n != 4) {
++    space = "raw";
++  }
++  const bool isColor = node.id.find("color") != std::string::npos ||
++                       node.family == "UsdUVTexture" || node.family == "gltf_colorimage";
++  if (space.empty() && !isColor) {
++    space = "raw";
++  }
++  const std::string cyclesSpace = CyclesColorSpace(space);
++  image->set_colorspace(cyclesSpace.empty() ? ustring() : ustring(cyclesSpace));
++  image->set_alpha_type(IMAGE_ALPHA_CHANNEL_PACKED);
++
++  const std::vector<int> tiles = FindUdimTiles(fileName);
++  if (!tiles.empty()) {
++    array<int> tileArray;
++    for (const int tile : tiles) {
++      tileArray.push_back_slow(tile);
++    }
++    image->set_tiles(tileArray);
++  }
++
++  const std::string filter = String(node, "filtertype", "linear");
++  image->set_interpolation(filter == "closest" ? INTERPOLATION_CLOSEST :
++                           filter == "cubic"   ? INTERPOLATION_CUBIC :
++                                                 INTERPOLATION_LINEAR);
++  std::string address = String(node, "uaddressmode", String(node, "wrapS", "periodic"));
++  image->set_extension(address == "clamp"                         ? EXTENSION_EXTEND :
++                       (address == "constant" || address == "black") ? EXTENSION_CLIP :
++                       address == "mirror"                        ? EXTENSION_MIRROR :
++                                                                    EXTENSION_REPEAT);
++  if (box) {
++    image->set_projection(NODE_IMAGE_PROJ_BOX);
++    Value blend;
++    if (ConstantFromVt(Parameter(node, "blend"), &blend)) {
++      image->set_projection_blend(std::clamp(blend.v[0], 0.0f, 1.0f));
++    }
++  }
++  Set(image, "Vector", uv);
++
++  const Value color = Output(image->output("Color"), 4, image->output("Alpha"));
++  return Resize(color, n);
++}
++
++Value Converter::Noise(
++    const Value &position, const NodeInfo &node, const int n, const bool is2d, const bool fractal)
++{
++  NoiseTextureNode *const noise = Create<NoiseTextureNode>();
++  noise->set_dimensions(is2d ? 2 : 3);
++  noise->set_use_normalize(false);
++  noise->set_scale(1.0f);
++  Set(noise, "Vector", position);
++  if (fractal) {
++    Set(noise, "Detail", Sub(In(node, "octaves", 1, Const(3.0f)), Const(1.0f)));
++    Set(noise, "Lacunarity", In(node, "lacunarity", 1, Const(2.0f)));
++    Set(noise, "Roughness", In(node, "diminish", 1, Const(0.5f)));
++  }
++  else {
++    noise->set_detail(0.0f);
++  }
++  if (n == 1) {
++    return Output(noise->output("Fac"), 1);
++  }
++  const Value color = Output(noise->output("Color"), 3);
++  return (n == 4) ? Combine({Channel(color, 0),
++                             Channel(color, 1),
++                             Channel(color, 2),
++                             Output(noise->output("Fac"), 1)}) :
++                    Resize(color, n);
++}
++
++Value Converter::Worley(
++    const Value &position, const Value &jitter, const int style, const int n, const bool is2d)
++{
++  std::vector<Value> channels;
++  for (int i = 0; i < n; ++i) {
++    VoronoiTextureNode *const voronoi = Create<VoronoiTextureNode>();
++    voronoi->set_dimensions(is2d ? 2 : 3);
++    voronoi->set_scale(1.0f);
++    voronoi->set_detail(0.0f);
++    voronoi->set_feature(i == 0 ? NODE_VORONOI_F1 : NODE_VORONOI_F2);
++    Set(voronoi, "Vector", position);
++    Set(voronoi, "Randomness", jitter);
++    channels.push_back(style == 1 ? Channel(Output(voronoi->output("Color"), 3), i) :
++                                    Output(voronoi->output("Distance"), 1));
++  }
++  return Combine(channels);
++}
++
++Value Converter::Ramp(const NodeInfo &node)
++{
++  const int count = std::clamp(Int(node, "num_intervals", 2), 2, 10);
++  const int interpolation = Int(node, "interpolation", 1);
++
++  /* Position along the ramp. */
++  const Value uv = TexCoord(node);
++  const Value u = Channel(uv, 0);
++  const Value v = Channel(uv, 1);
++  Value t = u;
++  const int type = Int(node, "type");
++  if (type == 1 || type == 2) {
++    const Value x = Sub(u, Const(0.5f));
++    const Value y = Sub(v, Const(0.5f));
++    if (type == 1) {
++      t = Math(NODE_MATH_SQRT, Add(Mul(x, x), Mul(y, y)));
++      t = Mul(t, Const(2.0f));
++    }
++    else {
++      t = Add(Div(Math(NODE_MATH_ARCTAN2, y, x), Const(2.0f * M_PI_F)), Const(0.5f));
++    }
++  }
++  else if (type == 3) {
++    t = Mul(Math(NODE_MATH_MAXIMUM,
++                 Math(NODE_MATH_ABSOLUTE, Sub(u, Const(0.5f))),
++                 Math(NODE_MATH_ABSOLUTE, Sub(v, Const(0.5f)))),
++            Const(2.0f));
++  }
++
++  Value result = In(node, "color1", 4, Const(0.0f));
++  Value previous = In(node, "interval1", 1);
++  for (int i = 2; i <= count; ++i) {
++    const std::string index = std::to_string(i);
++    const Value color = In(node, ("color" + index).c_str(), 4);
++    const Value interval = In(node, ("interval" + index).c_str(), 1);
++    Value f;
++    if (interpolation == 2) {
++      f = Math(NODE_MATH_SUBTRACT, Const(1.0f), Math(NODE_MATH_LESS_THAN, t, interval));
++    }
++    else {
++      const Value size = Math(NODE_MATH_MAXIMUM, Sub(interval, previous), Const(1e-6f));
++      f = Clamp(Div(Sub(t, previous), size), Const(0.0f), Const(1.0f));
++      if (interpolation == 1) {
++        f = SmoothStep(f, Const(0.0f), Const(1.0f));
++      }
++    }
++    result = Mix(result, color, f);
++    previous = interval;
++  }
++  return result;
++}
++
++Value Converter::Bump(const Value &height, const Value &scale, const Value *normal)
++{
++  BumpNode *const bump = Create<BumpNode>();
++  bump->set_strength(1.0f);
++  Set(bump, "Height", height);
++  Set(bump, "Distance", scale);
++  if (normal) {
++    Set(bump, "Normal", *normal);
++  }
++  return Output(bump->output("Normal"), 3);
++}
++
++Value Converter::NormalMap(const NodeInfo &node)
++{
++  /* A height converted to a normal map is a bump map. */
++  if (auto pathDs = Connection(node, "in").GetUpstreamNodePath()) {
++    const NodeInfo upstream = Info(pathDs->GetTypedValue(0.0f));
++    if (upstream.family == "heighttonormal") {
++      return Bump(In(upstream, "in", 1),
++                  Mul(In(upstream, "scale", 1, Const(1.0f)),
++                      In(node, "scale", 1, Const(1.0f))),
++                  nullptr);
++    }
++  }
++  NormalMapNode *const map = Create<NormalMapNode>();
++  Set(map, "Color", In(node, "in", 3, Const(0.5f, 0.5f, 1.0f)));
++  Set(map, "Strength", In(node, "scale", 1, Const(1.0f)));
++  return Output(map->output("Normal"), 3);
++}
++
++Value Converter::Eval(const TfToken &node, const TfToken &output)
++{
++  const auto key = std::make_pair(node, output);
++  const auto it = _values.find(key);
++  if (it != _values.end()) {
++    return it->second;
++  }
++  if (!_active.insert(key).second) {
++    return Value();
++  }
++  const Value value = EvalNode(Info(node), output);
++  _active.erase(key);
++  _values[key] = value;
++  return value;
++}
++
++Value Converter::EvalNode(const NodeInfo &node, const TfToken &output)
++{
++  const std::string &f = node.family;
++  const int n = node.n;
++  const auto in = [&](const char *name, const Value &fallback = Value()) {
++    return In(node, name, n, fallback);
++  };
++  const auto scalar = [&](const char *name, const float fallback = 0.0f) {
++    return In(node, name, 1, Const(fallback));
++  };
++  const auto unary = [&](const NodeMathType type) {
++    return Map(n, {in("in")}, [&](const std::vector<Value> &v) { return Math(type, v[0]); });
++  };
++  const auto binary = [&](const NodeMathType type) {
++    return Map(n, {in("in1"), in("in2")}, [&](const std::vector<Value> &v) {
++      return Math(type, v[0], v[1]);
++    });
++  };
++  /* Blend of fg over bg, mixed with the original. */
++  const auto blend = [&](const std::function<Value(const Value &, const Value &)> &fn) {
++    const Value fg = in("fg");
++    const Value bg = in("bg");
++    return Mix(bg, fn(fg, bg), scalar("mix", 1.0f));
++  };
++  const Value luma = Const(0.2722287f, 0.6740818f, 0.0536895f);
++
++  /* Math. */
++  if (f == "add") {
++    return Add(in("in1"), in("in2"));
++  }
++  if (f == "subtract") {
++    return Sub(in("in1"), in("in2"));
++  }
++  if (f == "multiply") {
++    return Mul(in("in1"), in("in2", Const(1.0f)));
++  }
++  if (f == "divide") {
++    return Div(in("in1"), in("in2", Const(1.0f)));
++  }
++  if (f == "modulo") {
++    return binary(NODE_MATH_FLOORED_MODULO);
++  }
++  if (f == "power") {
++    return binary(NODE_MATH_POWER);
++  }
++  if (f == "safepower") {
++    return Map(n, {in("in1"), in("in2")}, [&](const std::vector<Value> &v) {
++      return Mul(Math(NODE_MATH_SIGN, v[0]),
++                 Math(NODE_MATH_POWER, Math(NODE_MATH_ABSOLUTE, v[0]), v[1]));
++    });
++  }
++  if (f == "min") {
++    return binary(NODE_MATH_MINIMUM);
++  }
++  if (f == "max") {
++    return binary(NODE_MATH_MAXIMUM);
++  }
++  static const std::map<std::string, NodeMathType> unaryTypes = {
++      {"absval", NODE_MATH_ABSOLUTE}, {"floor", NODE_MATH_FLOOR},
++      {"ceil", NODE_MATH_CEIL},       {"round", NODE_MATH_ROUND},
++      {"sign", NODE_MATH_SIGN},       {"sin", NODE_MATH_SINE},
++      {"cos", NODE_MATH_COSINE},      {"tan", NODE_MATH_TANGENT},
++      {"asin", NODE_MATH_ARCSINE},    {"acos", NODE_MATH_ARCCOSINE},
++      {"sqrt", NODE_MATH_SQRT},       {"exp", NODE_MATH_EXPONENT},
++      {"fract", NODE_MATH_FRACTION}};
++  const auto unaryIt = unaryTypes.find(f);
++  if (unaryIt != unaryTypes.end()) {
++    return unary(unaryIt->second);
++  }
++  if (f == "ln") {
++    return Map(n, {in("in", Const(1.0f))}, [&](const std::vector<Value> &v) {
++      return Math(NODE_MATH_LOGARITHM, v[0], Const(float(M_E)));
++    });
++  }
++  if (f == "atan2" || f == "atan2_1_38") {
++    return Map(n, {in("iny"), in("inx", Const(1.0f))}, [&](const std::vector<Value> &v) {
++      return Math(NODE_MATH_ARCTAN2, v[0], v[1]);
++    });
++  }
++  if (f == "invert") {
++    return Sub(in("amount", Const(1.0f)), in("in"));
++  }
++  if (f == "clamp") {
++    return Clamp(in("in"), in("low"), in("high", Const(1.0f)));
++  }
++  if (f == "smoothstep") {
++    return SmoothStep(in("in"), in("low"), in("high", Const(1.0f)));
++  }
++  if (f == "remap" || f == "range") {
++    const Value inLow = in("inlow");
++    const Value outLow = in("outlow");
++    const Value outHigh = in("outhigh", Const(1.0f));
++    Value x = Div(Sub(in("in"), inLow), Sub(in("inhigh", Const(1.0f)), inLow));
++    if (f == "range") {
++      const Value gamma = in("gamma", Const(1.0f));
++      x = Map(n, {x, gamma}, [&](const std::vector<Value> &v) {
++        if (v[1].IsConstant() && v[1].v[0] == 1.0f) {
++          return v[0];
++        }
++        return Mul(Math(NODE_MATH_SIGN, v[0]),
++                   Math(NODE_MATH_POWER,
++                        Math(NODE_MATH_ABSOLUTE, v[0]),
++                        Div(Const(1.0f), v[1])));
++      });
++    }
++    x = Add(outLow, Mul(x, Sub(outHigh, outLow)));
++    if (f == "range" && Int(node, "doclamp")) {
++      x = Clamp(x, outLow, outHigh);
++    }
++    return x;
++  }
++  if (f == "mix") {
++    return Mix(in("bg"), in("fg"), In(node, "mix", 0));
++  }
++  if (f == "contrast") {
++    const Value pivot = in("pivot", Const(0.5f));
++    return Add(Mul(Sub(in("in"), pivot), in("amount", Const(1.0f))), pivot);
++  }
++  if (f == "dotproduct") {
++    return Dot(In(node, "in1", 0), In(node, "in2", 0));
++  }
++  if (f == "crossproduct") {
++    return VectorMath(
++        NODE_VECTOR_MATH_CROSS_PRODUCT, In(node, "in1", 3), In(node, "in2", 3));
++  }
++  if (f == "normalize") {
++    return VectorMath(NODE_VECTOR_MATH_NORMALIZE, in("in"));
++  }
++  if (f == "magnitude") {
++    const Value v = In(node, "in", 0);
++    return Math(NODE_MATH_SQRT, Dot(v, v));
++  }
++  if (f == "distance") {
++    const Value v = Sub(In(node, "in1", 0), In(node, "in2", 0));
++    return Math(NODE_MATH_SQRT, Dot(v, v));
++  }
++  if (f == "trianglewave") {
++    return Sub(Const(1.0f),
++               Mul(Math(NODE_MATH_PINGPONG, scalar("in"), Const(0.5f)), Const(2.0f)));
++  }
++  if (f == "hmtlxbias" || f == "hmtlxgain") {
++    const Value x = scalar("in");
++    const auto bias = [&](const Value &value, const Value &b) {
++      return Div(value,
++                 Add(Mul(Sub(Div(Const(1.0f), b), Const(2.0f)), Sub(Const(1.0f), value)),
++                     Const(1.0f)));
++    };
++    if (f == "hmtlxbias") {
++      return bias(x, scalar("bias", 0.5f));
++    }
++    const Value g = Sub(Const(1.0f), scalar("gain", 0.5f));
++    const Value low = Mul(bias(Mul(x, Const(2.0f)), g), Const(0.5f));
++    const Value high = Sub(
++        Const(1.0f), Mul(bias(Sub(Const(2.0f), Mul(x, Const(2.0f))), g), Const(0.5f)));
++    return Mix(high, low, Math(NODE_MATH_LESS_THAN, x, Const(0.5f)));
++  }
++
++  /* Color. */
++  if (f == "luminance") {
++    return Luminance(in("in"), In(node, "lumacoeffs", 3, luma));
++  }
++  if (f == "saturate") {
++    return Saturate(in("in"), scalar("amount", 1.0f), In(node, "lumacoeffs", 3, luma));
++  }
++  if (f == "rgbtohsv") {
++    return Hsv(in("in"), true);
++  }
++  if (f == "hsvtorgb") {
++    return Hsv(in("in"), false);
++  }
++  if (f == "hsvadjust") {
++    const Value amount = In(node, "amount", 3, Const(0.0f, 1.0f, 1.0f));
++    const Value hsv = Hsv(in("in"), true);
++    std::vector<Value> channels = {
++        Math(NODE_MATH_FRACTION, Add(Channel(hsv, 0), Channel(amount, 0))),
++        Mul(Channel(hsv, 1), Channel(amount, 1)),
++        Mul(Channel(hsv, 2), Channel(amount, 2))};
++    if (n == 4) {
++      channels.push_back(Channel(hsv, 3));
++    }
++    return Hsv(Combine(channels), false);
++  }
++  if (f == "colorcorrect") {
++    Value hsv = Hsv(In(node, "in", 3, Const(1.0f)), true);
++    Value c = Hsv(Combine({Math(NODE_MATH_FRACTION, Add(Channel(hsv, 0), scalar("hue"))),
++                           Channel(hsv, 1),
++                           Channel(hsv, 2)}),
++                  false);
++    c = Saturate(c, scalar("saturation", 1.0f), luma);
++    const Value gamma = Div(Const(1.0f), scalar("gamma", 1.0f));
++    c = Map(3, {c, gamma}, [&](const std::vector<Value> &v) {
++      return Math(NODE_MATH_POWER, Math(NODE_MATH_MAXIMUM, v[0], Const(0.0f)), v[1]);
++    });
++    const Value lift = scalar("lift");
++    c = Add(Mul(c, Sub(Const(1.0f), lift)), lift);
++    c = Mul(c, scalar("gain", 1.0f));
++    const Value pivot = scalar("contrastpivot", 0.5f);
++    c = Add(Mul(Sub(c, pivot), scalar("contrast", 1.0f)), pivot);
++    c = Mul(c, Math(NODE_MATH_POWER, Const(2.0f), scalar("exposure")));
++    if (n == 4) {
++      const Value alpha = Channel(In(node, "in", 4), 3);
++      c.n = 4;
++      c.alpha = alpha.out;
++      c.v[3] = alpha.v[0];
++    }
++    return c;
++  }
++  if (f == "hmtlxcomplementcolor") {
++    Value hsv = Hsv(in("in"), true);
++    return Hsv(Combine({Math(NODE_MATH_FRACTION, Add(Channel(hsv, 0), Const(0.5f))),
++                        Channel(hsv, 1),
++                        Channel(hsv, 2)}),
++               false);
++  }
++  if (f == "srgb_texture_to_lin_rec709") {
++    Value c = Map(std::min(n, 3), {in("in")}, [&](const std::vector<Value> &v) {
++      const Value high = Math(
++          NODE_MATH_POWER,
++          Math(NODE_MATH_MAXIMUM, Div(Add(v[0], Const(0.055f)), Const(1.055f)), Const(0.0f)),
++          Const(2.4f));
++      return Mix(high,
++                 Div(v[0], Const(12.92f)),
++                 Math(NODE_MATH_LESS_THAN, v[0], Const(0.04045f)));
++    });
++    return Resize(c, n);
++  }
++  if (f == "blackbody") {
++    BlackbodyNode *const blackbody = Create<BlackbodyNode>();
++    Set(blackbody, "Temperature", scalar("temperature", 5000.0f));
++    return Output(blackbody->output("Color"), 3);
++  }
++
++  /* Channels. */
++  if (f == "constant") {
++    return in("value");
++  }
++  if (f == "dot" || f == "plus_dot") {
++    return in("in");
++  }
++  if (f == "convert") {
++    return Resize(In(node, "in", 0), n);
++  }
++  if (f == "combine2" || f == "combine3" || f == "combine4") {
++    std::vector<Value> channels;
++    for (const char *name : {"in1", "in2", "in3", "in4"}) {
++      const VtValue parameter = Parameter(node, name);
++      if (!Connected(node, name) && parameter.IsEmpty()) {
++        break;
++      }
++      const Value value = In(node, name, 0);
++      for (int i = 0; i < value.n && int(channels.size()) < n; ++i) {
++        channels.push_back(Channel(value, i));
++      }
++    }
++    while (int(channels.size()) < n) {
++      channels.push_back(Const(0.0f));
++    }
++    return Combine(channels);
++  }
++  if (f == "extract") {
++    const Value value = In(node, "in", 0);
++    return Channel(value, std::clamp(Int(node, "index"), 0, 3));
++  }
++  if (TfStringStartsWith(f, "separate")) {
++    const std::string &name = output.GetString();
++    const char last = name.empty() ? 'r' : name.back();
++    const int channel = (last == 'g' || last == 'y') ? 1 :
++                        (last == 'b' || last == 'z') ? 2 :
++                        (last == 'a' || last == 'w') ? 3 :
++                                                       0;
++    return Channel(In(node, "in", 0), channel);
++  }
++  if (f == "swizzle") {
++    const Value value = In(node, "in", 0);
++    const std::string channels = String(node, "channels");
++    std::vector<Value> result;
++    for (int i = 0; i < n; ++i) {
++      const char c = (i < int(channels.size())) ? channels[i] : '0';
++      result.push_back(c == '1'                           ? Const(1.0f) :
++                       (c == 'r' || c == 'x') ? Channel(value, 0) :
++                       (c == 'g' || c == 'y') ? Channel(value, 1) :
++                       (c == 'b' || c == 'z') ? Channel(value, 2) :
++                       (c == 'a' || c == 'w') ? Channel(value, 3) :
++                                                Const(0.0f));
++    }
++    return Combine(result);
++  }
++  if (f == "premult" || f == "unpremult") {
++    const Value value = In(node, "in", 4);
++    const Value alpha = Channel(value, 3);
++    Value rgb = Resize(value, 3);
++    rgb = (f == "premult") ? Mul(rgb, alpha) : Div(rgb, alpha);
++    rgb.n = 4;
++    rgb.alpha = alpha.out;
++    rgb.v[3] = alpha.v[0];
++    return rgb;
++  }
++
++  /* Compositing. */
++  if (f == "plus") {
++    return blend([&](const Value &fg, const Value &bg) { return Add(bg, fg); });
++  }
++  if (f == "minus") {
++    return blend([&](const Value &fg, const Value &bg) { return Sub(bg, fg); });
++  }
++  if (f == "difference") {
++    return blend([&](const Value &fg, const Value &bg) {
++      return Map(n, {Sub(bg, fg)}, [&](const std::vector<Value> &v) {
++        return Math(NODE_MATH_ABSOLUTE, v[0]);
++      });
++    });
++  }
++  if (f == "screen") {
++    return blend([&](const Value &fg, const Value &bg) {
++      return Sub(Const(1.0f), Mul(Sub(Const(1.0f), fg), Sub(Const(1.0f), bg)));
++    });
++  }
++  if (f == "overlay") {
++    return blend([&](const Value &fg, const Value &bg) {
++      return Map(n, {fg, bg}, [&](const std::vector<Value> &v) {
++        const Value low = Mul(Const(2.0f), Mul(v[0], v[1]));
++        const Value high = Sub(Const(1.0f),
++                               Mul(Const(2.0f),
++                                   Mul(Sub(Const(1.0f), v[0]), Sub(Const(1.0f), v[1]))));
++        return Mix(high, low, Math(NODE_MATH_LESS_THAN, v[0], Const(0.5f)));
++      });
++    });
++  }
++  if (f == "burn") {
++    return blend([&](const Value &fg, const Value &bg) {
++      return Sub(Const(1.0f), Div(Sub(Const(1.0f), bg), fg));
++    });
++  }
++  if (f == "dodge") {
++    return blend([&](const Value &fg, const Value &bg) {
++      return Div(bg, Sub(Const(1.0f), fg));
++    });
++  }
++  if (f == "over") {
++    const Value fg = in("fg");
++    const Value bg = in("bg");
++    const Value alpha = Channel(fg, 3);
++    return Mix(bg, Add(fg, Mul(bg, Sub(Const(1.0f), alpha))), scalar("mix", 1.0f));
++  }
++  if (f == "inside") {
++    return Mul(in("in"), scalar("mask", 1.0f));
++  }
++  if (f == "outside") {
++    return Mul(in("in"), Sub(Const(1.0f), scalar("mask")));
++  }
++
++  /* Conditionals. */
++  if (f == "ifgreater" || f == "ifgreatereq" || f == "ifequal") {
++    const Value a = scalar("value1", 1.0f);
++    const Value b = scalar("value2");
++    Value condition;
++    if (f == "ifgreater") {
++      condition = Math(NODE_MATH_GREATER_THAN, a, b);
++    }
++    else if (f == "ifgreatereq") {
++      condition = Sub(Const(1.0f), Math(NODE_MATH_LESS_THAN, a, b));
++    }
++    else {
++      condition = Math(NODE_MATH_COMPARE, a, b, Const(1e-6f));
++    }
++    return Mix(in("in2"), in("in1"), condition);
++  }
++  if (f == "switch") {
++    const Value which = Math(NODE_MATH_FLOOR, scalar("which"));
++    Value result = in("in1");
++    for (int i = 1; i < 10; ++i) {
++      const std::string name = "in" + std::to_string(i + 1);
++      if (!Connected(node, name.c_str()) &&
++          (!node.schema.GetParameters().Get(TfToken(name)).GetValue()))
++      {
++        continue;
++      }
++      result = Mix(
++          result, in(name.c_str()), Math(NODE_MATH_COMPARE, which, Const(float(i)), Const(0.1f)));
++    }
++    return result;
++  }
++  if (f == "and") {
++    return Math(NODE_MATH_MINIMUM, scalar("in1"), scalar("in2"));
++  }
++  if (f == "or") {
++    return Math(NODE_MATH_MAXIMUM, scalar("in1"), scalar("in2"));
++  }
++  if (f == "not") {
++    return Sub(Const(1.0f), scalar("in"));
++  }
++
++  /* Geometry. */
++  if (f == "texcoord") {
++    return Resize(Output(Create<TextureCoordinateNode>()->output("UV"), 2), n);
++  }
++  if (f == "position") {
++    return Position(String(node, "space", "object"));
++  }
++  if (f == "normal") {
++    return Normal(String(node, "space", "object"));
++  }
++  if (f == "tangent" || f == "bitangent") {
++    TangentNode *const tangent = Create<TangentNode>();
++    tangent->set_direction_type(NODE_TANGENT_UVMAP);
++    const Value t = Output(tangent->output("Tangent"), 3);
++    return (f == "tangent") ?
++               t :
++               VectorMath(NODE_VECTOR_MATH_CROSS_PRODUCT, Normal("world"), t);
++  }
++  if (f == "viewdirection") {
++    return VectorMath(NODE_VECTOR_MATH_MULTIPLY,
++                      Output(Create<GeometryNode>()->output("Incoming"), 3),
++                      Const(-1.0f, -1.0f, -1.0f));
++  }
++  if (f == "facingratio" || f == "hmtlxfacingratio") {
++    const Value view = Output(Create<GeometryNode>()->output("Incoming"), 3);
++    const bool houdini = f == "hmtlxfacingratio";
++    const Value normal = (!houdini && Connected(node, "normal")) ? In(node, "normal", 3) :
++                                                                  Normal("world");
++    Value result = Math(NODE_MATH_ABSOLUTE, Dot(view, normal));
++    if (houdini) {
++      result = Math(NODE_MATH_POWER, result, Div(Const(1.0f), scalar("gamma", 1.0f)));
++    }
++    return Int(node, "invert") ? Sub(Const(1.0f), result) : result;
++  }
++  if (f == "geomcolor" || f == "geompropvalue" || f == "geompropvalueuniform" ||
++      f == "UsdPrimvarReader")
++  {
++    const std::string name = (f == "geomcolor")        ? "displayColor" :
++                             (f == "UsdPrimvarReader") ? String(node, "varname") :
++                                                         String(node, "geomprop");
++    const Value fallback = In(node, f == "UsdPrimvarReader" ? "fallback" : "default", n);
++    AttributeNode *const attribute = Create<AttributeNode>();
++    attribute->set_attribute(ustring(name));
++    if (fallback.IsConstant()) {
++      const Value missing = Resize(fallback, 3);
++      attribute->set_missing(make_float3(missing.v[0], missing.v[1], missing.v[2]));
++    }
++    if (n == 1) {
++      return Output(attribute->output("Fac"), 1);
++    }
++    return Output(attribute->output("Color"), n, n == 4 ? attribute->output("Alpha") : nullptr);
++  }
++  if (f == "transformpoint" || f == "transformvector" || f == "transformnormal") {
++    const auto space = [&](const char *name) {
++      return (String(node, name) == "world") ? NODE_VECTOR_TRANSFORM_CONVERT_SPACE_WORLD :
++                                               NODE_VECTOR_TRANSFORM_CONVERT_SPACE_OBJECT;
++    };
++    VectorTransformNode *const transform = Create<VectorTransformNode>();
++    transform->set_transform_type(f == "transformpoint"  ? NODE_VECTOR_TRANSFORM_TYPE_POINT :
++                                  f == "transformnormal" ? NODE_VECTOR_TRANSFORM_TYPE_NORMAL :
++                                                           NODE_VECTOR_TRANSFORM_TYPE_VECTOR);
++    transform->set_convert_from(space("fromspace"));
++    transform->set_convert_to(space("tospace"));
++    Set(transform, "Vector", In(node, "in", 3));
++    return Output(transform->output("Vector"), 3);
++  }
++  if (f == "ambientocclusion") {
++    AmbientOcclusionNode *const ao = Create<AmbientOcclusionNode>();
++    const Value distance = scalar("maxdistance", 1e18f);
++    Set(ao, "Distance", distance.IsConstant() && distance.v[0] > 1e18f ? Const(0.0f) : distance);
++    return Output(ao->output("AO"), 1);
++  }
++  if (f == "normalmap" || f == "normalmap_1_38" || f == "gltf_normalmap") {
++    return NormalMap(node);
++  }
++  if (f == "bump") {
++    const Value normal = Connected(node, "normal") ? In(node, "normal", 3) : Value();
++    return Bump(scalar("height"), scalar("scale", 1.0f), normal.out ? &normal : nullptr);
++  }
++
++  /* Texture coordinates. */
++  if (f == "place2d") {
++    const Value pivot = In(node, "pivot", 2);
++    const Value scale = In(node, "scale", 2, Const(1.0f));
++    const Value offset = In(node, "offset", 2);
++    const Value rotate = scalar("rotate");
++    Value uv = Sub(TexCoord(node), pivot);
++    if (Int(node, "operationorder") == 0) {
++      uv = Sub(Rotate2d(Div(uv, scale), rotate), offset);
++    }
++    else {
++      uv = Div(Rotate2d(Sub(uv, offset), rotate), scale);
++    }
++    uv = Add(uv, pivot);
++    uv.n = 2;
++    return uv;
++  }
++  if (f == "UsdTransform2d") {
++    Value uv = Mul(In(node, "in", 2), In(node, "scale", 2, Const(1.0f)));
++    uv = Rotate2d(uv, Mul(scalar("rotation"), Const(-1.0f)));
++    return Add(uv, In(node, "translation", 2));
++  }
++  if (f == "rotate2d") {
++    return Rotate2d(in("in"), scalar("amount"));
++  }
++  if (f == "rotate3d") {
++    VectorRotateNode *const rotate = Create<VectorRotateNode>();
++    rotate->set_rotate_type(NODE_VECTOR_ROTATE_TYPE_AXIS);
++    Set(rotate, "Vector", in("in"));
++    Set(rotate, "Axis", In(node, "axis", 3, Const(0.0f, 1.0f, 0.0f)));
++    Set(rotate, "Angle", Math(NODE_MATH_RADIANS, scalar("amount")));
++    return Output(rotate->output("Vector"), 3);
++  }
++
++  /* Textures. */
++  if (f == "image" || f == "gltf_image" || f == "gltf_colorimage" || f == "hextiledimage") {
++    Value uv = TexCoord(node);
++    if (f == "hextiledimage") {
++      /* Plain tiling, without the random offset of each hexagon. */
++      uv = Mul(uv, In(node, "tiling", 2, Const(1.0f)));
++    }
++    return Image(node, "file", uv, false, n);
++  }
++  if (f == "tiledimage") {
++    Value uv = Mul(TexCoord(node), In(node, "uvtiling", 2, Const(1.0f)));
++    uv = Sub(uv, In(node, "uvoffset", 2));
++    uv = Mul(Div(uv, In(node, "realworldimagesize", 2, Const(1.0f))),
++             In(node, "realworldtilesize", 2, Const(1.0f)));
++    return Image(node, "file", uv, false, n);
++  }
++  if (f == "UsdUVTexture") {
++    const Value uv = Connected(node, "st") ? In(node, "st", 2) : TexCoord(node);
++    Value color = Image(node, "file", uv, false, 4);
++    color = Add(Mul(color, In(node, "scale", 4, Const(1.0f))), In(node, "bias", 4));
++    const std::string &name = output.GetString();
++    if (name == "r" || name == "g" || name == "b" || name == "a") {
++      return Channel(color, name == "r" ? 0 : name == "g" ? 1 : name == "b" ? 2 : 3);
++    }
++    return (name == "rgb") ? Resize(color, 3) : color;
++  }
++  if (f == "triplanarprojection") {
++    /* One file for all axes. */
++    return Image(node, "filex", PositionIn(node), true, n);
++  }
++  if (f == "noise2d" || f == "noise3d" || f == "fractal2d" || f == "fractal3d") {
++    const bool is2d = f.back() == 'd' && f[f.size() - 2] == '2';
++    const Value noise = Noise(
++        is2d ? TexCoord(node) : PositionIn(node), node, n, is2d, TfStringStartsWith(f, "fractal"));
++    return Add(Mul(noise, in("amplitude", Const(1.0f))), in("pivot"));
++  }
++  if (f == "cellnoise2d" || f == "cellnoise3d") {
++    const bool is2d = f == "cellnoise2d";
++    WhiteNoiseTextureNode *const white = Create<WhiteNoiseTextureNode>();
++    white->set_dimensions(is2d ? 2 : 3);
++    Set(white,
++        "Vector",
++        VectorMath(NODE_VECTOR_MATH_FLOOR, is2d ? TexCoord(node) : PositionIn(node)));
++    return Resize(Output(white->output("Value"), 1), n);
++  }
++  if (f == "worleynoise2d" || f == "worleynoise3d") {
++    const bool is2d = f == "worleynoise2d";
++    return Worley(is2d ? TexCoord(node) : PositionIn(node),
++                  scalar("jitter", 1.0f),
++                  Int(node, "style"),
++                  n,
++                  is2d);
++  }
++  if (f == "unifiednoise2d" || f == "unifiednoise3d") {
++    const bool is2d = f == "unifiednoise2d";
++    const int dims = is2d ? 2 : 3;
++    const Value position = Add(
++        Mul(is2d ? TexCoord(node) : PositionIn(node), In(node, "freq", dims, Const(1.0f))),
++        In(node, "offset", dims));
++    const int type = Int(node, "type");
++    Value noise;
++    if (type == 1) {
++      WhiteNoiseTextureNode *const white = Create<WhiteNoiseTextureNode>();
++      white->set_dimensions(dims);
++      Set(white, "Vector", VectorMath(NODE_VECTOR_MATH_FLOOR, position));
++      noise = Output(white->output("Value"), 1);
++    }
++    else if (type == 2) {
++      noise = Worley(position, scalar("jitter", 1.0f), Int(node, "style"), 1, is2d);
++    }
++    else {
++      noise = Add(Mul(Noise(position, node, 1, is2d, type == 3), Const(0.5f)), Const(0.5f));
++    }
++    const Value outMin = scalar("outmin");
++    const Value outMax = scalar("outmax", 1.0f);
++    noise = Add(outMin, Mul(noise, Sub(outMax, outMin)));
++    return Int(node, "clampoutput", 1) ? Clamp(noise, outMin, outMax) : noise;
++  }
++  if (f == "randomfloat" || f == "randomcolor") {
++    WhiteNoiseTextureNode *const white = Create<WhiteNoiseTextureNode>();
++    white->set_dimensions(2);
++    Set(white, "Vector", Combine({scalar("in"), scalar("seed"), Const(0.0f)}));
++    if (f == "randomcolor") {
++      return Output(white->output("Color"), 3);
++    }
++    const Value low = scalar("min");
++    return Add(low, Mul(Output(white->output("Value"), 1), Sub(scalar("max", 1.0f), low)));
++  }
++  if (f == "checkerboard" || f == "hmtlxcheckers2d") {
++    const Value uv = Sub(Mul(TexCoord(node), In(node, "uvtiling", 2, Const(8.0f))),
++                         In(node, "uvoffset", 2));
++    const Value sum = Add(Math(NODE_MATH_FLOOR, Channel(uv, 0)),
++                          Math(NODE_MATH_FLOOR, Channel(uv, 1)));
++    const Value odd = Math(NODE_MATH_FLOORED_MODULO, sum, Const(2.0f));
++    if (f == "hmtlxcheckers2d") {
++      return odd;
++    }
++    return Mix(In(node, "color2", 3), In(node, "color1", 3, Const(1.0f)), odd);
++  }
++  if (f == "ramplr" || f == "ramptb") {
++    const Value uv = TexCoord(node);
++    const Value t = Clamp(Channel(uv, f == "ramplr" ? 0 : 1), Const(0.0f), Const(1.0f));
++    return (f == "ramplr") ? Mix(in("valuel"), in("valuer"), t) :
++                             Mix(in("valueb"), in("valuet"), t);
++  }
++  if (f == "splitlr" || f == "splittb") {
++    const Value t = Channel(TexCoord(node), f == "splitlr" ? 0 : 1);
++    const Value high = Sub(Const(1.0f), Math(NODE_MATH_LESS_THAN, t, scalar("center", 0.5f)));
++    return (f == "splitlr") ? Mix(in("valuel"), in("valuer"), high) :
++                              Mix(in("valueb"), in("valuet"), high);
++  }
++  if (f == "ramp4") {
++    const Value uv = Clamp(TexCoord(node), Const(0.0f), Const(1.0f));
++    const Value u = Channel(uv, 0);
++    return Mix(Mix(in("valuebl"), in("valuebr"), u),
++               Mix(in("valuetl"), in("valuetr"), u),
++               Channel(uv, 1));
++  }
++  if (f == "ramp") {
++    return Ramp(node);
++  }
++  if (f == "time" || f == "frame") {
++    return Const(0.0f);
++  }
++
++  LOG_WARNING << "MaterialX node " << node.id << " is not supported, in " << _id.GetText();
++  Value fallback;
++  return Resize(ConstantFromVt(Parameter(node, "default"), &fallback) ? fallback : Const(0.0f),
++                n);
++}
++
++/* Surfaces. */
++
++void Converter::SetNormal(const NodeInfo &node,
++                          const char *name,
++                          ShaderNode *bsdf,
++                          const char *input)
++{
++  if (Connected(node, name)) {
++    const Value normal = In(node, name, 3);
++    if (normal.out) {
++      Set(bsdf, input, normal);
++    }
++  }
++}
++
++void Converter::Absorption(const Value &color, const Value &depth, const Value &weight)
++{
++  /* Only constants, so there is no volume shader when it is not needed. */
++  if (!color.IsConstant() || !depth.IsConstant() || depth.v[0] <= 0.0f ||
++      (weight.IsConstant() && weight.v[0] <= 0.0f))
++  {
++    return;
++  }
++  float sigma[3];
++  float density = 0.0f;
++  for (int i = 0; i < 3; ++i) {
++    sigma[i] = -std::log(std::clamp(color.v[i], 1e-3f, 1.0f)) / depth.v[0];
++    density = std::max(density, sigma[i]);
++  }
++  if (density <= 0.0f) {
++    return;
++  }
++  AbsorptionVolumeNode *const absorption = Create<AbsorptionVolumeNode>();
++  absorption->set_color(make_float3(
++      1.0f - sigma[0] / density, 1.0f - sigma[1] / density, 1.0f - sigma[2] / density));
++  absorption->set_density(density);
++  volume = absorption->output("Volume");
++}
++
++bool Converter::StandardSurface(const NodeInfo &node, ShaderInput *input)
++{
++  const Value white = Const(1.0f, 1.0f, 1.0f);
++  const auto s = [&](const char *name, const float d) { return In(node, name, 1, Const(d)); };
++  const auto c = [&](const char *name) { return In(node, name, 3, white); };
++
++  PrincipledBsdfNode *const bsdf = Create<PrincipledBsdfNode>();
++  const Value transmission = s("transmission", 0.0f);
++  const Value subsurface = s("subsurface", 0.0f);
++  const Value depth = s("transmission_depth", 0.0f);
++  const Value transmissionColor = c("transmission_color");
++  const bool absorbs = depth.IsConstant() && depth.v[0] > 0.0f && transmissionColor.IsConstant();
++
++  Value base = Mul(c("base_color"), s("base", 1.0f));
++  base = Mix(base, c("subsurface_color"), subsurface);
++  /* The tint applies both when entering and leaving, Cycles applies the base color once. */
++  base = Mix(
++      base, absorbs ? white : Mul(transmissionColor, transmissionColor), transmission);
++  Set(bsdf, "Base Color", base);
++  Set(bsdf, "Diffuse Roughness", s("diffuse_roughness", 0.0f));
++  Set(bsdf, "Metallic", s("metalness", 0.0f));
++  Set(bsdf, "Roughness", s("specular_roughness", 0.2f));
++  Set(bsdf, "IOR", s("specular_IOR", 1.5f));
++  Set(bsdf, "Specular IOR Level", Mul(s("specular", 1.0f), Const(0.5f)));
++  Set(bsdf, "Specular Tint", c("specular_color"));
++  Set(bsdf, "Anisotropic", s("specular_anisotropy", 0.0f));
++  Set(bsdf, "Anisotropic Rotation", s("specular_rotation", 0.0f));
++  Set(bsdf, "Transmission Weight", transmission);
++  Set(bsdf, "Subsurface Weight", subsurface);
++  Set(bsdf, "Subsurface Radius", c("subsurface_radius"));
++  Set(bsdf, "Subsurface Scale", s("subsurface_scale", 1.0f));
++  Set(bsdf, "Subsurface Anisotropy", s("subsurface_anisotropy", 0.0f));
++  Set(bsdf, "Sheen Weight", s("sheen", 0.0f));
++  Set(bsdf, "Sheen Tint", c("sheen_color"));
++  Set(bsdf, "Sheen Roughness", s("sheen_roughness", 0.3f));
++  Set(bsdf, "Coat Weight", s("coat", 0.0f));
++  Set(bsdf, "Coat Tint", c("coat_color"));
++  Set(bsdf, "Coat Roughness", s("coat_roughness", 0.1f));
++  Set(bsdf, "Coat IOR", s("coat_IOR", 1.5f));
++  Set(bsdf, "Thin Film Thickness", s("thin_film_thickness", 0.0f));
++  Set(bsdf, "Thin Film IOR", s("thin_film_IOR", 1.5f));
++  Set(bsdf, "Emission Color", c("emission_color"));
++  Set(bsdf, "Emission Strength", s("emission", 0.0f));
++  const Value opacity = c("opacity");
++  Set(bsdf, "Alpha", Dot(opacity, Const(1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 3.0f)));
++  SetNormal(node, "normal", bsdf, "Normal");
++  SetNormal(node, "coat_normal", bsdf, "Coat Normal");
++  Absorption(transmissionColor, depth, transmission);
++  _graph->connect(bsdf->output("BSDF"), input);
++  return true;
++}
++
++bool Converter::OpenPbr(const NodeInfo &node, ShaderInput *input)
++{
++  const Value white = Const(1.0f, 1.0f, 1.0f);
++  const auto s = [&](const char *name, const float d) { return In(node, name, 1, Const(d)); };
++  const auto c = [&](const char *name) { return In(node, name, 3, white); };
++
++  PrincipledBsdfNode *const bsdf = Create<PrincipledBsdfNode>();
++  const Value transmission = s("transmission_weight", 0.0f);
++  const Value subsurface = s("subsurface_weight", 0.0f);
++  const Value depth = s("transmission_depth", 0.0f);
++  const Value transmissionColor = c("transmission_color");
++  const bool absorbs = depth.IsConstant() && depth.v[0] > 0.0f && transmissionColor.IsConstant();
++
++  Value base = Mul(c("base_color"), s("base_weight", 1.0f));
++  base = Mix(base, c("subsurface_color"), subsurface);
++  /* The tint applies both when entering and leaving, Cycles applies the base color once. */
++  base = Mix(
++      base, absorbs ? white : Mul(transmissionColor, transmissionColor), transmission);
++  Set(bsdf, "Base Color", base);
++  Set(bsdf, "Diffuse Roughness", s("base_diffuse_roughness", 0.0f));
++  Set(bsdf, "Metallic", s("base_metalness", 0.0f));
++  Set(bsdf, "Roughness", s("specular_roughness", 0.3f));
++  Set(bsdf, "IOR", s("specular_ior", 1.5f));
++  Set(bsdf, "Specular IOR Level", Mul(s("specular_weight", 1.0f), Const(0.5f)));
++  Set(bsdf, "Specular Tint", c("specular_color"));
++  Set(bsdf, "Anisotropic", s("specular_roughness_anisotropy", 0.0f));
++  Set(bsdf, "Transmission Weight", transmission);
++  Set(bsdf, "Subsurface Weight", subsurface);
++  Set(bsdf, "Subsurface Radius", Mul(c("subsurface_radius_scale"), s("subsurface_radius", 1.0f)));
++  bsdf->set_subsurface_scale(1.0f);
++  Set(bsdf, "Subsurface Anisotropy", s("subsurface_scatter_anisotropy", 0.0f));
++  Set(bsdf, "Sheen Weight", s("fuzz_weight", 0.0f));
++  Set(bsdf, "Sheen Tint", c("fuzz_color"));
++  Set(bsdf, "Sheen Roughness", s("fuzz_roughness", 0.5f));
++  Set(bsdf, "Coat Weight", s("coat_weight", 0.0f));
++  Set(bsdf, "Coat Tint", c("coat_color"));
++  Set(bsdf, "Coat Roughness", s("coat_roughness", 0.0f));
++  Set(bsdf, "Coat IOR", s("coat_ior", 1.6f));
++  /* In micrometers instead of nanometers. */
++  Set(bsdf,
++      "Thin Film Thickness",
++      Mul(Mul(s("thin_film_thickness", 0.5f), s("thin_film_weight", 0.0f)), Const(1000.0f)));
++  Set(bsdf, "Thin Film IOR", s("thin_film_ior", 1.4f));
++  Set(bsdf, "Emission Color", c("emission_color"));
++  Set(bsdf, "Emission Strength", s("emission_luminance", 0.0f));
++  Set(bsdf, "Alpha", s("geometry_opacity", 1.0f));
++  SetNormal(node, "geometry_normal", bsdf, "Normal");
++  SetNormal(node, "geometry_coat_normal", bsdf, "Coat Normal");
++  Absorption(transmissionColor, depth, transmission);
++  _graph->connect(bsdf->output("BSDF"), input);
++  return true;
++}
++
++bool Converter::GltfPbr(const NodeInfo &node, ShaderInput *input)
++{
++  const Value white = Const(1.0f, 1.0f, 1.0f);
++  const auto s = [&](const char *name, const float d) { return In(node, name, 1, Const(d)); };
++
++  PrincipledBsdfNode *const bsdf = Create<PrincipledBsdfNode>();
++  Set(bsdf, "Base Color", In(node, "base_color", 3, white));
++  Set(bsdf, "Metallic", s("metallic", 1.0f));
++  Set(bsdf, "Roughness", s("roughness", 1.0f));
++  Set(bsdf, "IOR", s("ior", 1.5f));
++  Set(bsdf, "Specular IOR Level", Mul(s("specular", 1.0f), Const(0.5f)));
++  Set(bsdf, "Specular Tint", In(node, "specular_color", 3, white));
++  Set(bsdf, "Transmission Weight", s("transmission", 0.0f));
++  const Value sheen = In(node, "sheen_color", 3);
++  bsdf->set_sheen_weight((sheen.out || sheen.v[0] + sheen.v[1] + sheen.v[2] > 0.0f) ? 1.0f : 0.0f);
++  Set(bsdf, "Sheen Tint", sheen);
++  Set(bsdf, "Sheen Roughness", s("sheen_roughness", 0.0f));
++  Set(bsdf, "Coat Weight", s("clearcoat", 0.0f));
++  Set(bsdf, "Coat Roughness", s("clearcoat_roughness", 0.0f));
++  Set(bsdf, "Emission Color", In(node, "emissive", 3));
++  Set(bsdf, "Emission Strength", s("emissive_strength", 1.0f));
++  const int mode = Int(node, "alpha_mode");
++  const Value alpha = s("alpha", 1.0f);
++  if (mode == 1) {
++    Set(bsdf,
++        "Alpha",
++        Sub(Const(1.0f), Math(NODE_MATH_LESS_THAN, alpha, s("alpha_cutoff", 0.5f))));
++  }
++  else if (mode == 2) {
++    Set(bsdf, "Alpha", alpha);
++  }
++  SetNormal(node, "normal", bsdf, "Normal");
++  SetNormal(node, "clearcoat_normal", bsdf, "Coat Normal");
++  _graph->connect(bsdf->output("BSDF"), input);
++  return true;
++}
++
++bool Converter::PreviewSurface(const NodeInfo &node, ShaderInput *input)
++{
++  const auto s = [&](const char *name, const float d) { return In(node, name, 1, Const(d)); };
++
++  PrincipledBsdfNode *const bsdf = Create<PrincipledBsdfNode>();
++  Set(bsdf, "Base Color", In(node, "diffuseColor", 3, Const(0.18f)));
++  Set(bsdf, "Metallic", s("metallic", 0.0f));
++  Set(bsdf, "Roughness", s("roughness", 0.5f));
++  Set(bsdf, "IOR", s("ior", 1.5f));
++  Set(bsdf, "Coat Weight", s("clearcoat", 0.0f));
++  Set(bsdf, "Coat Roughness", s("clearcoatRoughness", 0.01f));
++  Set(bsdf, "Emission Color", In(node, "emissiveColor", 3));
++  bsdf->set_emission_strength(1.0f);
++  Set(bsdf, "Alpha", s("opacity", 1.0f));
++  SetNormal(node, "normal", bsdf, "Normal");
++  _graph->connect(bsdf->output("BSDF"), input);
++  return true;
++}
++
++bool Converter::Disney(const NodeInfo &node, ShaderInput *input)
++{
++  const auto s = [&](const char *name, const float d) { return In(node, name, 1, Const(d)); };
++
++  PrincipledBsdfNode *const bsdf = Create<PrincipledBsdfNode>();
++  Set(bsdf, "Base Color", In(node, "baseColor", 3, Const(0.16f)));
++  Set(bsdf, "Metallic", s("metallic", 0.0f));
++  Set(bsdf, "Roughness", s("roughness", 0.5f));
++  Set(bsdf, "IOR", s("ior", 1.5f));
++  Set(bsdf, "Specular IOR Level", s("specular", 0.5f));
++  Set(bsdf, "Anisotropic", s("anisotropic", 0.0f));
++  Set(bsdf, "Sheen Weight", s("sheen", 0.0f));
++  Set(bsdf, "Coat Weight", s("clearcoat", 0.0f));
++  Set(bsdf, "Coat Roughness", Sub(Const(1.0f), s("clearcoatGloss", 1.0f)));
++  Set(bsdf, "Transmission Weight", s("specTrans", 0.0f));
++  Set(bsdf, "Subsurface Weight", s("subsurface", 0.0f));
++  Set(bsdf, "Subsurface Radius", In(node, "subsurfaceDistance", 3, Const(1.0f)));
++  bsdf->set_subsurface_scale(1.0f);
++  _graph->connect(bsdf->output("BSDF"), input);
++  return true;
++}
++
++bool Converter::Surface(const TfToken &name, ShaderInput *input)
++{
++  const NodeInfo node = Info(name);
++  const std::string &f = node.family;
++  if (++_surfaceDepth > 32) {
++    return false;
++  }
++  if (f == "standard_surface") {
++    return StandardSurface(node, input);
++  }
++  if (f == "open_pbr_surface") {
++    return OpenPbr(node, input);
++  }
++  if (f == "gltf_pbr") {
++    return GltfPbr(node, input);
++  }
++  if (f == "UsdPreviewSurface") {
++    return PreviewSurface(node, input);
++  }
++  if (f == "disney_principled") {
++    return Disney(node, input);
++  }
++  if (f == "surface_unlit") {
++    EmissionNode *const emission = Create<EmissionNode>();
++    Set(emission, "Color", In(node, "emission_color", 3, Const(1.0f, 1.0f, 1.0f)));
++    Set(emission, "Strength", In(node, "emission", 1, Const(1.0f)));
++    TransparentBsdfNode *const transparent = Create<TransparentBsdfNode>();
++    MixClosureNode *const mix = Create<MixClosureNode>();
++    Set(mix, "Fac", In(node, "opacity", 1, Const(1.0f)));
++    _graph->connect(transparent->output("BSDF"), mix->input("Closure1"));
++    _graph->connect(emission->output("Emission"), mix->input("Closure2"));
++    _graph->connect(mix->output("Closure"), input);
++    return true;
++  }
++  if (f == "mix") {
++    MixClosureNode *const mix = Create<MixClosureNode>();
++    Set(mix, "Fac", In(node, "mix", 1));
++    bool any = false;
++    const std::pair<const char *, const char *> sides[] = {{"bg", "Closure1"}, {"fg", "Closure2"}};
++    for (const auto &side : sides) {
++      if (auto ds = Connection(node, side.first).GetUpstreamNodePath()) {
++        any |= Surface(ds->GetTypedValue(0.0f), mix->input(side.second));
++      }
++    }
++    if (any) {
++      _graph->connect(mix->output("Closure"), input);
++    }
++    return any;
++  }
++  if (f == "surfacematerial" || f == "convert") {
++    for (const char *source : {"surfaceshader", "in"}) {
++      if (auto ds = Connection(node, source).GetUpstreamNodePath()) {
++        return Surface(ds->GetTypedValue(0.0f), input);
++      }
++    }
++  }
++  LOG_WARNING << "MaterialX surface " << node.id << " is not supported, in " << _id.GetText();
++  return false;
++}
++
++bool Converter::Displacement(const TfToken &name, ShaderInput *input)
++{
++  const NodeInfo node = Info(name);
++  if (node.family != "displacement") {
++    return false;
++  }
++  if (!Connected(node, "displacement")) {
++    return false;
++  }
++  const Value scale = In(node, "scale", 1, Const(1.0f));
++  if (scale.IsConstant() && scale.v[0] == 0.0f) {
++    return false;
++  }
++  if (node.id.find("vector3") != std::string::npos) {
++    VectorDisplacementNode *const displacement = Create<VectorDisplacementNode>();
++    displacement->set_space(NODE_NORMAL_MAP_OBJECT);
++    displacement->set_midlevel(0.0f);
++    Set(displacement, "Vector", In(node, "displacement", 3));
++    Set(displacement, "Scale", scale);
++    _graph->connect(displacement->output("Displacement"), input);
++  }
++  else {
++    DisplacementNode *const displacement = Create<DisplacementNode>();
++    displacement->set_midlevel(0.0f);
++    Set(displacement, "Height", In(node, "displacement", 1));
++    Set(displacement, "Scale", scale);
++    _graph->connect(displacement->output("Displacement"), input);
++  }
++  return true;
++}
++
++TfToken TerminalNode(HdMaterialNetworkSchema network, const char *terminal)
++{
++  auto ds = network.GetTerminals().Get(TfToken(terminal)).GetUpstreamNodePath();
++  return ds ? ds->GetTypedValue(0.0f) : TfToken();
++}
++
++bool IsMaterialXNode(HdMaterialNetworkSchema network, const TfToken &name)
++{
++  if (name.IsEmpty()) {
++    return false;
++  }
++  HdMaterialNodeSchema node = network.GetNodes().Get(name);
++  if (!node) {
++    return false;
++  }
++  auto ds = node.GetNodeIdentifier();
++  return ds && TfStringStartsWith(ds->GetTypedValue(0.0f).GetString(), "ND_");
++}
++
++}  // namespace
++
++bool IsMaterialXNetwork(HdMaterialNetworkSchema network)
++{
++  return network && (IsMaterialXNode(network, TerminalNode(network, "surface")) ||
++                     IsMaterialXNode(network, TerminalNode(network, "displacement")));
++}
++
++unique_ptr<ShaderGraph> BuildMaterialXGraph(HdMaterialNetworkSchema network,
++                                            const SdfPath &id,
++                                            bool *hasDisplacement)
++{
++  unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
++  Converter converter(network, graph.get(), id);
++  const TfToken surface = TerminalNode(network, "surface");
++  if (surface.IsEmpty() || !converter.Surface(surface, graph->output()->input("Surface"))) {
++    return nullptr;
++  }
++  if (converter.volume) {
++    graph->connect(converter.volume, graph->output()->input("Volume"));
++  }
++  const TfToken displacement = TerminalNode(network, "displacement");
++  *hasDisplacement = !displacement.IsEmpty() &&
++                     converter.Displacement(displacement,
++                                            graph->output()->input("Displacement"));
++  return graph;
++}
++
++HDCYCLES_NAMESPACE_CLOSE_SCOPE
+diff --git a/src/hydra/materialx.h b/src/hydra/materialx.h
+new file mode 100644
+index 000000000..b3b47ea5a
+--- /dev/null
++++ b/src/hydra/materialx.h
+@@ -0,0 +1,34 @@
++/* SPDX-FileCopyrightText: 2026 Blender Foundation
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include "hydra/config.h"
++
++#include "util/unique_ptr.h"
++
++#include <pxr/imaging/hd/materialNetworkSchema.h>
++
++CCL_NAMESPACE_BEGIN
++class Shader;
++class ShaderGraph;
++CCL_NAMESPACE_END
++
++HDCYCLES_NAMESPACE_OPEN_SCOPE
++
++/* True if the surface or displacement terminal is a MaterialX node. */
++bool IsMaterialXNetwork(PXR_NS::HdMaterialNetworkSchema network);
++
++/* Convert a MaterialX network to Cycles nodes. Returns null when the surface node is not
++ * supported. */
++CCL_NS::unique_ptr<CCL_NS::ShaderGraph> BuildMaterialXGraph(
++    PXR_NS::HdMaterialNetworkSchema network, const PXR_NS::SdfPath &id, bool *hasDisplacement);
++
++/* Convert a USD color space to a Cycles one, empty to detect it from the image. */
++std::string CyclesColorSpace(const std::string &space);
++
++/* Find the tiles of a file name with <UDIM>. */
++std::vector<int> FindUdimTiles(const std::string &fileName);
++
++HDCYCLES_NAMESPACE_CLOSE_SCOPE

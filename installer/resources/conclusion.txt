@@ -1,0 +1,9 @@
+hdCycles is installed. Start Houdini and choose Cycles in the Solaris viewport, or run husk -R HdCyclesPlugin. The LOPs are in the Tab menu under Cycles.
+
+Library/Logs/hdCycles/install.log says which Houdini builds were found and checked. A build where the check failed shows a notice instead of loading the plugin.
+
+After a macOS update, open "Precompile Metal Kernels.command" in Library/Application Support/hdCycles to compile the Metal kernels again. After installing another Houdini build of the same version, run this installer again so that it is checked too (it works without that, unchecked); a new Houdini version (such as 22.5) needs an hdCycles package made for it.
+
+What this build changes in Cycles: PATCHES.md and the patches folder in Library/Application Support/hdCycles. Built with Houdini @BUILDS@.
+
+To remove it, open "Uninstall hdCycles.command" in Library/Application Support/hdCycles.

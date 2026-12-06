@@ -1,0 +1,420 @@
+Summary: Adds per-object and per-light Cycles settings (visibility, holdout, shadow catcher, light groups).
+hydra: object and light properties
+
+Objects read constant primvars 'cycles:object:*' (ray visibility, holdout, shadow catcher, light group,
+asset name, shadow terminator, AO distance, caustics). Lights read 'inputs:cycles:*' (ray visibility,
+MIS, caustics, max bounces, spread, portal, light group). Dome visibility reaches the background.
+Adds the shadow_catcher AOV; without it the shadow is put into the beauty.
+
+diff --git a/src/hydra/CMakeLists.txt b/src/hydra/CMakeLists.txt
+index e751c6a34..82372ddac 100644
+--- a/src/hydra/CMakeLists.txt
++++ b/src/hydra/CMakeLists.txt
+@@ -37,6 +37,7 @@ set(SRC_HD_CYCLES_HEADERS
+   node_util.h
+   output_driver.h
+   pointcloud.h
++  properties.h
+   render_buffer.h
+   render_delegate.h
+   render_pass.h
+@@ -59,6 +60,7 @@ set(SRC_HD_CYCLES
+   node_util.cpp
+   output_driver.cpp
+   pointcloud.cpp
++  properties.cpp
+   render_buffer.cpp
+   render_delegate.cpp
+   render_pass.cpp
+diff --git a/src/hydra/geometry.inl b/src/hydra/geometry.inl
+index 063481c7d..7f7007ba1 100644
+--- a/src/hydra/geometry.inl
++++ b/src/hydra/geometry.inl
+@@ -6,6 +6,7 @@
+ #include "hydra/geometry.h"
+ #include "hydra/instancer.h"
+ #include "hydra/material.h"
++#include "hydra/properties.h"
+ #include "hydra/session.h"
+ #include "hydra/util.h"
+ #include "scene/geometry.h"
+@@ -42,7 +43,7 @@ HdDirtyBits HdCyclesGeometry<Base, CyclesBase>::GetInitialDirtyBitsMask() const
+ {
+   return HdChangeTracker::DirtyPrimID | HdChangeTracker::DirtyTransform |
+          HdChangeTracker::DirtyMaterialId | HdChangeTracker::DirtyVisibility |
+-         HdChangeTracker::DirtyInstancer;
++         HdChangeTracker::DirtyInstancer | HdChangeTracker::DirtyPrimvar;
+ }
+ 
+ template<typename Base, typename CyclesBase>
+@@ -186,9 +187,13 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
+     }
+   }
+ 
+-  if (HdChangeTracker::IsVisibilityDirty(*dirtyBits, id)) {
++  if (*dirtyBits & (HdChangeTracker::DirtyVisibility | HdChangeTracker::DirtyPrimvar |
++                    HdChangeTracker::DirtyTransform | HdChangeTracker::DirtyInstancer |
++                    HdChangeTracker::DirtyInstanceIndex))
++  {
++    const HdCyclesObjectProperties properties(HdPrimvarsSchema::GetFromParent(primDs));
+     for (Object *instance : _instances) {
+-      instance->set_visibility(Base::IsVisible() ? PATH_RAY_VISIBILITY_OBJECT_ALL : 0);
++      properties.Apply(instance, Base::IsVisible());
+     }
+   }
+ 
+diff --git a/src/hydra/light.cpp b/src/hydra/light.cpp
+index d55d16783..6db353772 100644
+--- a/src/hydra/light.cpp
++++ b/src/hydra/light.cpp
+@@ -4,6 +4,7 @@
+  * SPDX-License-Identifier: Apache-2.0 */
+ 
+ #include "hydra/light.h"
++#include "hydra/properties.h"
+ #include "hydra/session.h"
+ #include "hydra/util.h"
+ #include "kernel/types.h"
+@@ -33,28 +34,9 @@ extern Transform convert_transform(const GfMatrix4d &matrix);
+ TF_DEFINE_PRIVATE_TOKENS(_tokens,
+     (visibleInPrimaryRay)
+     (falloff)
+-    ((lightgroup, "cycles:lightgroup"))
+-    ((inputsLightgroup, "inputs:cycles:lightgroup"))
+ );
+ // clang-format on
+ 
+-/* Light group name, from the "inputs:cycles:lightgroup" or "cycles:lightgroup" attribute of the
+- * light as a string or token. */
+-static std::string GetLightGroup(const HdContainerDataSourceHandle &lightDs)
+-{
+-  for (const TfToken &name : {_tokens->inputsLightgroup, _tokens->lightgroup}) {
+-    const TfToken token = GetTypedValue<TfToken>(lightDs, name);
+-    if (!token.IsEmpty()) {
+-      return token.GetString();
+-    }
+-    const std::string value = GetTypedValue<std::string>(lightDs, name);
+-    if (!value.empty()) {
+-      return value;
+-    }
+-  }
+-  return std::string();
+-}
+-
+ HdCyclesLight::HdCyclesLight(const SdfPath &sprimId, const TfToken &lightType)
+     : HdLight(sprimId), _lightType(lightType)
+ {
+@@ -120,14 +102,19 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
+ 
+     _light->set_normalize(false);
+ 
+-    if (auto ds = GetTypedDataSource<bool>(lightDs, _tokens->visibleInPrimaryRay)) {
+-      if (ds->GetTypedValue(0.0f)) {
+-        _object->set_visibility(_object->get_visibility() | PATH_RAY_VISIBILITY_CAMERA);
+-      }
+-      else {
+-        _object->set_visibility(_object->get_visibility() & ~PATH_RAY_VISIBILITY_CAMERA);
+-      }
++    /* Domes are visible to the camera by default, other lights are not */
++    uint32_t visibility = PATH_RAY_VISIBILITY_ALL;
++    if (!GetTypedValue<bool>(lightDs,
++                             _tokens->visibleInPrimaryRay,
++                             _lightType == HdPrimTypeTokens->domeLight))
++    {
++      visibility &= ~PATH_RAY_VISIBILITY_CAMERA;
+     }
++    _object->set_visibility(LightVisibility(lightDs, visibility));
++
++    _light->set_use_mis(LightProperty(lightDs, "use_mis", 1.0f) != 0.0f);
++    _light->set_use_caustics(LightProperty(lightDs, "use_caustics", 0.0f) != 0.0f);
++    _light->set_max_bounces(static_cast<int>(LightProperty(lightDs, "max_bounces", 1024.0f)));
+ 
+     if (auto ds = GetTypedDataSource<bool>(lightDs, HdLightTokens->shadowEnable)) {
+       _light->set_cast_shadow(ds->GetTypedValue(0.0f));
+@@ -155,7 +142,8 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
+     {
+       AreaLight *area_light = static_cast<AreaLight *>(_light);
+ 
+-      area_light->set_spread(M_PI_F);
++      area_light->set_spread(GfDegreesToRadians(LightProperty(lightDs, "spread", 180.0f)));
++      area_light->set_is_portal(LightProperty(lightDs, "portal", 0.0f) != 0.0f);
+ 
+       if (_lightType == HdPrimTypeTokens->diskLight) {
+         const float radius = GetTypedValue<float>(lightDs, HdLightTokens->radius, 0.5f);
+@@ -213,7 +201,7 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
+       strength = zero_float3();
+     }
+ 
+-    _object->set_lightgroup(ustring(GetLightGroup(lightDs)));
++    _object->set_lightgroup(ustring(LightProperty(lightDs, "lightgroup")));
+ 
+     _light->set_strength(strength);
+     _light->set_is_enabled(visible);
+@@ -227,7 +215,9 @@ void HdCyclesLight::Sync(HdSceneDelegate *sceneDelegate,
+     PopulateShaderGraph(lightDs, renderParam);
+   }
+ 
+-  if (_light->is_modified()) {
++  if (_light->is_modified() || _object->is_modified()) {
++    lock.scene->light_manager->tag_update(lock.scene, LightManager::LIGHT_MODIFIED);
++    _object->tag_update(lock.scene);
+     _light->tag_update(lock.scene);
+   }
+ 
+diff --git a/src/hydra/properties.cpp b/src/hydra/properties.cpp
+new file mode 100644
+index 000000000..e451a7f6c
+--- /dev/null
++++ b/src/hydra/properties.cpp
+@@ -0,0 +1,150 @@
++/* SPDX-FileCopyrightText: 2025 Blender Foundation
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++#include "hydra/properties.h"
++#include "hydra/util.h"
++
++HDCYCLES_NAMESPACE_OPEN_SCOPE
++
++namespace {
++
++struct RayType {
++  const char *name;
++  uint32_t flag;
++};
++
++const RayType kRayTypes[] = {
++    {"visible_camera", PATH_RAY_VISIBILITY_CAMERA},
++    {"visible_diffuse", PATH_RAY_VISIBILITY_DIFFUSE},
++    {"visible_glossy", PATH_RAY_VISIBILITY_GLOSSY},
++    {"visible_transmission", PATH_RAY_VISIBILITY_TRANSMIT},
++    {"visible_volume_scatter", PATH_RAY_VISIBILITY_VOLUME_SCATTER},
++    {"visible_shadow", PATH_RAY_VISIBILITY_SHADOW},
++};
++
++/* Number from any scalar, or from an array of one. */
++bool ToFloat(VtValue value, float *result)
++{
++  if (value.IsHolding<VtIntArray>() && value.UncheckedGet<VtIntArray>().size() == 1) {
++    value = VtValue(value.UncheckedGet<VtIntArray>()[0]);
++  }
++  else if (value.IsHolding<VtFloatArray>() && value.UncheckedGet<VtFloatArray>().size() == 1) {
++    value = VtValue(value.UncheckedGet<VtFloatArray>()[0]);
++  }
++  if (value.IsHolding<bool>()) {
++    *result = value.UncheckedGet<bool>() ? 1.0f : 0.0f;
++    return true;
++  }
++  const VtValue number = VtValue::Cast<float>(value);
++  if (number.IsEmpty()) {
++    return false;
++  }
++  *result = number.UncheckedGet<float>();
++  return true;
++}
++
++std::string ToString(const VtValue &value)
++{
++  if (value.IsHolding<std::string>()) {
++    return value.UncheckedGet<std::string>();
++  }
++  if (value.IsHolding<TfToken>()) {
++    return value.UncheckedGet<TfToken>().GetString();
++  }
++  if (value.IsHolding<VtStringArray>() && value.UncheckedGet<VtStringArray>().size() == 1) {
++    return value.UncheckedGet<VtStringArray>()[0];
++  }
++  return std::string();
++}
++
++VtValue LightValue(const HdContainerDataSourceHandle &lightDs, const char *name)
++{
++  if (lightDs) {
++    for (const char *prefix : {"inputs:cycles:", "cycles:"}) {
++      const auto ds = HdSampledDataSource::Cast(lightDs->Get(TfToken(std::string(prefix) + name)));
++      if (ds) {
++        VtValue value = ds->GetValue(0.0f);
++        if (!value.IsEmpty()) {
++          return value;
++        }
++      }
++    }
++  }
++  return VtValue();
++}
++
++}  // namespace
++
++HdCyclesObjectProperties::HdCyclesObjectProperties(const HdPrimvarsSchema &primvars)
++{
++  const auto value = [&](const char *name) {
++    return ReadPrimvar(primvars, TfToken(std::string("cycles:object:") + name));
++  };
++  const auto number = [&](const char *name, float result) {
++    ToFloat(value(name), &result);
++    return result;
++  };
++
++  visibility = PATH_RAY_VISIBILITY_OBJECT_ALL;
++  for (const RayType &ray : kRayTypes) {
++    if (number(ray.name, 1.0f) == 0.0f) {
++      visibility &= ~ray.flag;
++    }
++  }
++
++  holdout = number("holdout", 0.0f) != 0.0f;
++  shadow_catcher = number("shadow_catcher", 0.0f) != 0.0f;
++  caustics_caster = number("caustics_caster", 0.0f) != 0.0f;
++  caustics_receiver = number("caustics_receiver", 0.0f) != 0.0f;
++  /* Defaults of the sockets */
++  shadow_terminator_shading_offset = number("shadow_terminator_shading_offset", 0.0f);
++  shadow_terminator_geometry_offset = number("shadow_terminator_geometry_offset", 0.1f);
++  ao_distance = number("ao_distance", 0.0f);
++  lightgroup = ustring(ToString(value("lightgroup")));
++  asset_name = ustring(ToString(value("asset_name")));
++}
++
++void HdCyclesObjectProperties::Apply(Object *object, const bool visible) const
++{
++  object->set_visibility(visible ? visibility : 0);
++  object->set_use_holdout(holdout);
++  object->set_is_shadow_catcher(shadow_catcher);
++  object->set_is_caustics_caster(caustics_caster);
++  object->set_is_caustics_receiver(caustics_receiver);
++  object->set_shadow_terminator_shading_offset(shadow_terminator_shading_offset);
++  object->set_shadow_terminator_geometry_offset(shadow_terminator_geometry_offset);
++  object->set_ao_distance(ao_distance);
++  object->set_lightgroup(lightgroup);
++  object->set_asset_name(asset_name);
++}
++
++float LightProperty(const HdContainerDataSourceHandle &lightDs,
++                    const char *name,
++                    const float fallback)
++{
++  float result = fallback;
++  ToFloat(LightValue(lightDs, name), &result);
++  return result;
++}
++
++std::string LightProperty(const HdContainerDataSourceHandle &lightDs, const char *name)
++{
++  return ToString(LightValue(lightDs, name));
++}
++
++uint32_t LightVisibility(const HdContainerDataSourceHandle &lightDs, uint32_t visibility)
++{
++  for (const RayType &ray : kRayTypes) {
++    const float on = LightProperty(lightDs, ray.name, -1.0f);
++    if (on == 0.0f) {
++      visibility &= ~ray.flag;
++    }
++    else if (on > 0.0f) {
++      visibility |= ray.flag;
++    }
++  }
++  return visibility;
++}
++
++HDCYCLES_NAMESPACE_CLOSE_SCOPE
+diff --git a/src/hydra/properties.h b/src/hydra/properties.h
+new file mode 100644
+index 000000000..ac5f54f70
+--- /dev/null
++++ b/src/hydra/properties.h
+@@ -0,0 +1,38 @@
++/* SPDX-FileCopyrightText: 2025 Blender Foundation
++ *
++ * SPDX-License-Identifier: Apache-2.0 */
++
++#pragma once
++
++#include "hydra/config.h"
++#include "scene/object.h"
++
++#include <pxr/imaging/hd/dataSource.h>
++#include <pxr/imaging/hd/primvarsSchema.h>
++
++HDCYCLES_NAMESPACE_OPEN_SCOPE
++
++/* Object settings from "primvars:cycles:object:<name>". Constant primvars are inherited, so they may
++ * be authored on a parent. */
++struct HdCyclesObjectProperties {
++  explicit HdCyclesObjectProperties(const PXR_NS::HdPrimvarsSchema &primvars);
++
++  void Apply(CCL_NS::Object *object, const bool visible) const;
++
++  uint32_t visibility;
++  bool holdout, shadow_catcher, caustics_caster, caustics_receiver;
++  float shadow_terminator_shading_offset, shadow_terminator_geometry_offset, ao_distance;
++  CCL_NS::ustring lightgroup, asset_name;
++};
++
++/* Light settings from "inputs:cycles:<name>" or "cycles:<name>". The fallback is returned when there
++ * is none. */
++float LightProperty(const PXR_NS::HdContainerDataSourceHandle &lightDs,
++                    const char *name,
++                    const float fallback);
++std::string LightProperty(const PXR_NS::HdContainerDataSourceHandle &lightDs, const char *name);
++
++/* Visibility with the ray types turned off or on by "visible_<type>" settings. */
++uint32_t LightVisibility(const PXR_NS::HdContainerDataSourceHandle &lightDs, uint32_t visibility);
++
++HDCYCLES_NAMESPACE_CLOSE_SCOPE
+diff --git a/src/hydra/session.cpp b/src/hydra/session.cpp
+index 3ae051b02..d666c0eae 100644
+--- a/src/hydra/session.cpp
++++ b/src/hydra/session.cpp
+@@ -9,6 +9,7 @@
+ // Have to include shader.h before background.h so that 'set_shader' uses the correct 'set'
+ // overload taking a 'Node *', rather than the one taking a 'bool'
+ #include "scene/background.h"
++#include "scene/film.h"
+ #include "scene/light.h"
+ #include "scene/shader_graph.h"
+ #include "scene/shader_nodes.h"
+@@ -42,6 +43,7 @@ const std::unordered_map<TfToken, PassType, TfToken::HashFunctor> kAovToPass = {
+     {TfToken("background"), PASS_BACKGROUND},
+     {TfToken("ao"), PASS_AO},
+     // Data passes
++    {TfToken("shadow_catcher"), PASS_SHADOW_CATCHER},
+     {TfToken("mist"), PASS_MIST},
+     {TfToken("position"), PASS_POSITION},
+     {TfToken("uv"), PASS_UV},
+@@ -213,6 +215,7 @@ void HdCyclesSession::UpdateScene()
+       if (light->is_background_light()) {
+         background_light = light;
+         scene->background->set_lightgroup(object->get_lightgroup());
++        scene->background->set_visibility(object->get_visibility());
+         break;
+       }
+     }
+@@ -220,6 +223,7 @@ void HdCyclesSession::UpdateScene()
+     if (!background_light) {
+       scene->background->set_shader(scene->default_background);
+       scene->background->set_transparent(true);
++      scene->background->set_visibility(PATH_RAY_VISIBILITY_ALL);
+       scene->background->set_lightgroup(ustring());
+ 
+       /* Set background color depending to non-zero value if there are no
+@@ -251,6 +255,8 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
+   // Update passes with requested AOV bindings
+   _aovBindings = aovBindings;
+ 
++  bool shadow_catcher = false;
++
+   // Unnamed combined passes that Cycles adds (for denoising and adaptive sampling) are merged into
+   // any other noisy combined pass, so make sure that is not a light group
+   for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
+@@ -282,7 +288,11 @@ void HdCyclesSession::SyncAovBindings(const HdRenderPassAovBindingVector &aovBin
+     pass->set_mode(mode);
+     pass->set_name(ustring(aovBinding.aovName.GetString()));
+     pass->set_lightgroup(lightgroup);
++    shadow_catcher |= (type == PASS_SHADOW_CATCHER);
+   }
++
++  // With its own pass the shadow is left out of the beauty, otherwise it goes into the alpha
++  scene->film->set_use_approximate_shadow_catcher(!shadow_catcher);
+ }
+ 
+ void HdCyclesSession::RemoveAovBinding(HdRenderBuffer *renderBuffer)

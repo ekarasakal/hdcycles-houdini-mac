@@ -1,0 +1,197 @@
+#usda 1.0
+(
+    upAxis = "Y"
+)
+def Xform "World"
+{
+    def Camera "cam"
+    {
+        float focalLength = 35
+        float horizontalAperture = 36
+        float verticalAperture = 24
+        float2 clippingRange = (0.1, 1000)
+        double shutter:open = -0.25
+        double shutter:close = 0.25
+        double3 xformOp:translate = (0, 0, 9)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def DistantLight "key"
+    {
+        float inputs:intensity = 3
+        float inputs:angle = 1
+        bool inputs:normalize = 1
+        double3 xformOp:rotateXYZ = (-40, 40, 0)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+    def Volume "nomat" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        rel field:density = </World/nomat/density>
+        rel field:flame = </World/nomat/flame>
+        rel field:temperature = </World/nomat/temperature>
+        rel field:vel = </World/nomat/vel>
+        double3 xformOp:translate = (-3, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        def OpenVDBAsset "density"
+        {
+            asset filePath = @./vdb/fire.vdb@
+            token fieldName = "density"
+        }
+        def OpenVDBAsset "flame"
+        {
+            asset filePath = @./vdb/fire.vdb@
+            token fieldName = "flame"
+        }
+        def OpenVDBAsset "temperature"
+        {
+            asset filePath = @./vdb/fire.vdb@
+            token fieldName = "temperature"
+        }
+        def OpenVDBAsset "vel"
+        {
+            asset filePath = @./vdb/fire.vdb@
+            token fieldName = "vel"
+        }
+    }
+    def Material "m_dens"
+    {
+        token outputs:cycles:volume.connect = </World/m_dens/v.outputs:volume>
+        def Shader "v"
+        {
+            uniform token info:id = "cycles_principled_volume"
+            float inputs:density = 4
+            color3f inputs:color = (0.8, 0.8, 0.8)
+            token outputs:volume
+        }
+    }
+    def Volume "dens" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        rel material:binding = </World/m_dens>
+        rel field:density = </World/dens/density>
+        rel field:flame = </World/dens/flame>
+        rel field:temperature = </World/dens/temperature>
+        rel field:vel = </World/dens/vel>
+        double3 xformOp:translate = (-1, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        def OpenVDBAsset "density"
+        {
+            asset filePath = @./vdb/fire.vdb@
+            token fieldName = "density"
+        }
+        def OpenVDBAsset "flame"
+        {
+            asset filePath = @./vdb/fire.vdb@
+            token fieldName = "flame"
+        }
+        def OpenVDBAsset "temperature"
+        {
+            asset filePath = @./vdb/fire.vdb@
+            token fieldName = "temperature"
+        }
+        def OpenVDBAsset "vel"
+        {
+            asset filePath = @./vdb/fire.vdb@
+            token fieldName = "vel"
+        }
+    }
+    def Material "m_fire"
+    {
+        token outputs:cycles:volume.connect = </World/m_fire/v.outputs:volume>
+        def Shader "v"
+        {
+            uniform token info:id = "cycles_principled_volume"
+            float inputs:density = 3
+            color3f inputs:color = (0.2, 0.2, 0.2)
+            float inputs:blackbody_intensity = 1
+            float inputs:temperature = 2000
+            string inputs:temperature_attribute = "temperature"
+            token outputs:volume
+        }
+    }
+    def Volume "fire" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        rel material:binding = </World/m_fire>
+        rel field:density = </World/fire/density>
+        rel field:flame = </World/fire/flame>
+        rel field:temperature = </World/fire/temperature>
+        rel field:vel = </World/fire/vel>
+        double3 xformOp:translate = (1, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        def OpenVDBAsset "density"
+        {
+            asset filePath = @./vdb/fire.vdb@
+            token fieldName = "density"
+        }
+        def OpenVDBAsset "flame"
+        {
+            asset filePath = @./vdb/fire.vdb@
+            token fieldName = "flame"
+        }
+        def OpenVDBAsset "temperature"
+        {
+            asset filePath = @./vdb/fire.vdb@
+            token fieldName = "temperature"
+        }
+        def OpenVDBAsset "vel"
+        {
+            asset filePath = @./vdb/fire.vdb@
+            token fieldName = "vel"
+        }
+    }
+    def Material "m_emis"
+    {
+        token outputs:cycles:volume.connect = </World/m_emis/v.outputs:volume>
+        def Shader "a"
+        {
+            uniform token info:id = "cycles_attribute"
+            string inputs:attribute = "flame"
+            float outputs:fac
+        }
+        def Shader "v"
+        {
+            uniform token info:id = "cycles_principled_volume"
+            float inputs:density = 1
+            float inputs:emission_strength.connect = </World/m_emis/a.outputs:fac>
+            color3f inputs:emission_color = (1, 0.2, 0.05)
+            token outputs:volume
+        }
+    }
+    def Volume "emis" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        rel material:binding = </World/m_emis>
+        rel field:density = </World/emis/density>
+        rel field:flame = </World/emis/flame>
+        rel field:temperature = </World/emis/temperature>
+        rel field:vel = </World/emis/vel>
+        double3 xformOp:translate = (3, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        def OpenVDBAsset "density"
+        {
+            asset filePath = @./vdb/fire.vdb@
+            token fieldName = "density"
+        }
+        def OpenVDBAsset "flame"
+        {
+            asset filePath = @./vdb/fire.vdb@
+            token fieldName = "flame"
+        }
+        def OpenVDBAsset "temperature"
+        {
+            asset filePath = @./vdb/fire.vdb@
+            token fieldName = "temperature"
+        }
+        def OpenVDBAsset "vel"
+        {
+            asset filePath = @./vdb/fire.vdb@
+            token fieldName = "vel"
+        }
+    }
+}
+def Scope "Render"
+{
+    def RenderSettings "blur"
+    {
+        rel camera = </World/cam>
+        int2 resolution = (640, 420)
+        bool cycles:integrator:motion_blur = 1
+    }
+}

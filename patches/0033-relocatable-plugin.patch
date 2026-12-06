@@ -1,0 +1,31 @@
+Summary: No absolute paths in the plugin: it finds Houdini's libraries through the Houdini program that loads it, so it does not depend on Houdini's install folder.
+Plugin without absolute rpaths.
+
+hdCycles.dylib had rpaths into /Applications/Houdini/Houdini22.0.459 (Houdini and Python
+frameworks) next to @loader_path/../../lib. They are not needed: Houdini, hython and husk load the
+plugin into a process whose own rpaths already find Houdini's libraries, and dyld uses them for
+the plugin too. Checked by rendering with husk with the absolute rpaths removed. The plugin now
+has only @loader_path/../../lib. build_hdcycles_h22.sh also builds with -ffile-prefix-map, so the
+source paths in assert and log messages no longer carry the builder's home folder, and
+make_installer.sh refuses a package that contains the builder's home folder or an absolute rpath.
+
+diff --git a/src/hydra/CMakeLists.txt b/src/hydra/CMakeLists.txt
+--- a/src/hydra/CMakeLists.txt
++++ b/src/hydra/CMakeLists.txt
+@@ -187,12 +187,13 @@
+ 
+   if(APPLE AND HOUDINI_FOUND)
+     # The target file is installed as is, so link with the install rpath right away: bundled
+-    # libraries relative to houdini/dso/usd, then the Houdini and Python frameworks.
++    # libraries relative to houdini/dso/usd. Houdini's own libraries (USD, Python) are found
++    # through the rpaths of the Houdini program that loads the plugin, wherever Houdini is
++    # installed, so the plugin has no absolute paths.
+     set_target_properties(${HdCyclesPluginName}
+       PROPERTIES
+       BUILD_WITH_INSTALL_RPATH ON
+-      INSTALL_RPATH
+-      "@loader_path/../../lib;${HOUDINI_ROOT}/Frameworks/Houdini.framework/Libraries;${HOUDINI_ROOT}/Frameworks/Python.framework/Versions/Current/lib")
++      INSTALL_RPATH "@loader_path/../../lib")
+   endif()
+ 
+   set(PLUG_INFO_ROOT "..")

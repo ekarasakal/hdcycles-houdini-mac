@@ -1,0 +1,103 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+
+def Xform "World"
+{
+    def Camera "cam"
+    {
+        float focalLength = 35
+        float horizontalAperture = 36
+        float verticalAperture = 24
+        double3 xformOp:translate = (0, 1.5, 9)
+        double3 xformOp:rotateXYZ = (-8, 0, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateXYZ"]
+    }
+
+    def Scope "geo"
+    {
+        def Sphere "a"
+        {
+            double radius = 0.7
+            double3 xformOp:translate = (-2, 0.7, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+        def Sphere "b"
+        {
+            double radius = 0.7
+            double3 xformOp:translate = (0, 0.7, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+        def Sphere "c"
+        {
+            double radius = 0.7
+            double3 xformOp:translate = (2, 0.7, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+        def Xform "inst1" (
+            instanceable = true
+            prepend references = </Proto>
+        )
+        {
+            double3 xformOp:translate = (-1, 0.35, 1.6)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+        def Xform "inst2" (
+            instanceable = true
+            prepend references = </Proto>
+        )
+        {
+            double3 xformOp:translate = (1, 0.35, 1.6)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+        def Mesh "floor"
+        {
+            int[] faceVertexCounts = [4]
+            int[] faceVertexIndices = [0, 1, 2, 3]
+            point3f[] points = [(-8, 0, -8), (-8, 0, 8), (8, 0, 8), (8, 0, -8)]
+        }
+    }
+
+    # Red: lights only ball a
+    def SphereLight "red" (
+        prepend apiSchemas = ["CollectionAPI:lightLink"]
+    )
+    {
+        color3f inputs:color = (1, 0.15, 0.1)
+        float inputs:intensity = 40
+        float inputs:radius = 0.2
+        uniform bool collection:lightLink:includeRoot = 0
+        rel collection:lightLink:includes = [</World/geo/a>, </World/geo/inst1>]
+        double3 xformOp:translate = (-3, 4, 2)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    # Blue: lights everything, ball b casts no shadow from it
+    def SphereLight "blue" (
+        prepend apiSchemas = ["CollectionAPI:shadowLink"]
+    )
+    {
+        color3f inputs:color = (0.15, 0.3, 1)
+        float inputs:intensity = 40
+        float inputs:radius = 0.2
+        rel collection:shadowLink:excludes = </World/geo/b>
+        double3 xformOp:translate = (3, 4, 2)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+
+    def DomeLight "dome"
+    {
+        float inputs:intensity = 0.05
+    }
+}
+
+class Xform "Proto"
+{
+    def Sphere "ball"
+    {
+        double radius = 0.35
+    }
+}

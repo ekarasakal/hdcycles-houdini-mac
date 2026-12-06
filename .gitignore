@@ -1,0 +1,21 @@
+/src/
+/build/
+/dist/
+/cycles/
+/logs/
+/renders/
+.DS_Store
+*.exr
+* [0-9]
+* [0-9].*
+__pycache__/
+!tests/reference/*.exr
+/dist_installer/
+/build-*/
+/dist-*/
+/package/
+/package-*/
+*.rat
+
+# Output of the viewport tests
+/test/viewport/

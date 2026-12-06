@@ -1,0 +1,15 @@
+THIRD-PARTY NOTICES
+
+Cycles, (c) Blender Foundation and contributors. Apache License 2.0, modified (see below).
+Parts of Cycles are under BSD-3-Clause, MIT and Zlib licenses, as marked in its source files. The full texts are in the licenses folder.
+Embree 4, (c) Intel Corporation. Apache License 2.0.
+Open Image Denoise 2 and its included libraries, (c) Intel Corporation and others. Apache License 2.0.
+NanoVDB (part of OpenVDB), (c) Contributors to the OpenVDB Project. Apache License 2.0.
+Zstandard, (c) Meta Platforms, Inc. and affiliates. BSD-3-Clause License.
+sse2neon, (c) its contributors. MIT License.
+fmt, (c) Victor Zverovich and contributors. MIT License.
+Code generated from the headers of oneTBB (Apache License 2.0), OpenSubdiv (Apache License 2.0, modified) and Boost (Boost Software License 1.0), as shipped with Houdini.
+
+Houdini's own libraries are used from the Houdini installation and are not included.
+
+Changes to Cycles: the hydra delegate was changed for Houdini @LABEL@ (device selection, AOVs, motion blur, materials, volumes, object and light settings, film settings, cryptomatte) and the build was adapted to macOS.

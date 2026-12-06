@@ -1,0 +1,9 @@
+This installs Blender's Cycles renderer as a Hydra delegate for Houdini @LABEL@ (Solaris), for your user only. No password is needed.
+
+It works with every build of Houdini @LABEL@ on this Mac, wherever Houdini is installed. Needs an Apple Silicon Mac. Quit Houdini before you continue.
+
+The plugin goes to your Library/Application Support/hdCycles folder, one per Houdini version. For each Houdini build found, the installer checks that the plugin loads and renders there; the first check compiles the Metal kernels, which takes a few minutes, and the Installer waits for it. A package file, cycles.json, is then written to the preferences of each Houdini version found; an existing one is kept as a backup. Where that folder cannot be written, the settings go into that version's houdini.env instead, also with a backup. The logs are in Library/Logs/hdCycles.
+
+The next page lists what this build changes in Cycles. The patches and their notes (PATCHES.md) are installed with the plugin.
+
+This build is not made or supported by the Blender Foundation or SideFX.

@@ -1,0 +1,372 @@
+Summary: Fixes USD Preview Surface materials: emission, clearcoat, cutouts, normal maps, texture colors.
+UsdPreviewSurface and UsdUVTexture fixes: emission (was black), clearcoat, opacityThreshold cutouts, specular workflow, texture scale/bias, r/g/b outputs, normal maps, UsdTransform2d, and texture color spaces, which Houdini 22 passes as the colorSpace of the file parameter. Textures use straight alpha.
+
+diff --git a/src/hydra/material.cpp b/src/hydra/material.cpp
+index ad5dcb8e7..9b546d027 100644
+--- a/src/hydra/material.cpp
++++ b/src/hydra/material.cpp
+@@ -60,9 +60,32 @@ TF_DEFINE_PRIVATE_TOKENS(CyclesMaterialTokens,
+     (wrapS)
+     (wrapT)
+     (periodic)
++    (sourceColorSpace)
++    (normal)
++    (scale)
++    (bias)
++    (rotation)
++    (opacityThreshold)
++    (useSpecularWorkflow)
++    (specularColor)
++    (occlusion)
+ );
+ // clang-format on
+ 
++/* Convert a USD color space to a Cycles one. An empty color space is detected from the image. */
++static std::string CyclesColorSpace(const std::string &space)
++{
++  if (space == "raw" || space == "data" || space == "identity" || space == "lin_rec709" ||
++      space == "lin_rec709_scene")
++  {
++    return "data";
++  }
++  if (space == "sRGB" || space == "srgb_texture" || space == "srgb_rec709_scene") {
++    return "__builtin_srgb";
++  }
++  return std::string();
++}
++
+ /* Simple class to handle remapping of USDPreviewSurface nodes and parameters to Cycles
+  * equivalents. */
+ class UsdToCyclesMapping {
+@@ -151,12 +174,45 @@ class UsdToCyclesTexture : public UsdToCyclesMapping {
+ 
+         return "extension";
+       }
++      if (name == CyclesMaterialTokens->sourceColorSpace) {
++        const std::string space = value->IsHolding<TfToken>() ?
++                                      value->UncheckedGet<TfToken>().GetString() :
++                                      value->GetWithDefault<std::string>();
++        *value = VtValue(CyclesColorSpace(space));
++        return "colorspace";
++      }
+     }
+ 
+     return UsdToCyclesMapping::parameterName(name, inputConnection, value);
+   }
+ };
+ 
++class UsdToCyclesTransform2d : public UsdToCyclesMapping {
++ public:
++  using UsdToCyclesMapping::UsdToCyclesMapping;
++
++  std::string parameterName(const TfToken &name,
++                            const ShaderInput *inputConnection,
++                            VtValue *value) const override
++  {
++    if (inputConnection && name == CyclesMaterialTokens->result) {
++      return "vector";
++    }
++    if (value) {
++      if (name == CyclesMaterialTokens->rotation) {
++        const float degrees = VtValue::Cast<float>(*value).GetWithDefault(0.0f);
++        *value = VtValue(GfVec3f(0.0f, 0.0f, GfDegreesToRadians(degrees)));
++      }
++      else if (value->IsHolding<GfVec2f>()) {
++        const GfVec2f v = value->UncheckedGet<GfVec2f>();
++        const float z = (name == CyclesMaterialTokens->scale) ? 1.0f : 0.0f;
++        *value = VtValue(GfVec3f(v[0], v[1], z));
++      }
++    }
++    return UsdToCyclesMapping::parameterName(name, inputConnection, value);
++  }
++};
++
+ namespace {
+ 
+ class UsdToCycles {
+@@ -164,11 +220,12 @@ class UsdToCycles {
+       "principled_bsdf",
+       {
+           {TfToken("diffuseColor"), ustring("base_color")},
+-          {TfToken("emissiveColor"), ustring("emission")},
+-          {TfToken("specularColor"), ustring("specular")},
++          {TfToken("emissiveColor"), ustring("emission_color")},
++          {TfToken("clearcoat"), ustring("coat_weight")},
+           {TfToken("clearcoatRoughness"), ustring("coat_roughness")},
+           {TfToken("opacity"), ustring("alpha")},
+-          /* opacityThreshold */
++          /* opacityThreshold, useSpecularWorkflow and specularColor are handled in
++           * FinalizePreviewSurface(). */
+           /* occlusion */
+           /* displacement */
+       }};
+@@ -181,6 +238,9 @@ class UsdToCycles {
+           {TfToken("file"), ustring("filename")},
+           {TfToken("sourceColorSpace"), ustring("colorspace")},
+       }};
++  const UsdToCyclesTransform2d UsdTransform2d = {"mapping",
++                                                 {{TfToken("in"), ustring("vector")},
++                                                  {TfToken("translation"), ustring("location")}}};
+   const UsdToCyclesMapping UsdPrimvarReader = {"attribute",
+                                                {{TfToken("varname"), ustring("attribute")}}};
+ 
+@@ -193,6 +253,9 @@ class UsdToCycles {
+     if (usdNodeType == CyclesMaterialTokens->UsdUVTexture) {
+       return &UsdUVTexture;
+     }
++    if (usdNodeType == CyclesMaterialTokens->UsdTransform2d) {
++      return &UsdTransform2d;
++    }
+     if (usdNodeType == CyclesMaterialTokens->UsdPrimvarReader_float ||
+         usdNodeType == CyclesMaterialTokens->UsdPrimvarReader_float2 ||
+         usdNodeType == CyclesMaterialTokens->UsdPrimvarReader_float3 ||
+@@ -213,6 +276,16 @@ TfStaticData<UsdToCycles> sUsdToCyles;
+ 
+ }  // namespace
+ 
++template<typename T>
++static T GetNodeParameter(HdMaterialNodeSchema node, const TfToken &name, const T &fallback)
++{
++  auto valueDs = node.GetParameters().Get(name).GetValue();
++  if (!valueDs) {
++    return fallback;
++  }
++  return VtValue::Cast<T>(valueDs->GetValue(0.0f)).GetWithDefault(fallback);
++}
++
+ static void AddInstanceIdAOV(ShaderGraph *graph)
+ {
+   /* Instance AOV is provided for every network, to make picking work. */
+@@ -262,7 +335,7 @@ void HdCyclesMaterial::Sync(HdSceneDelegate *sceneDelegate,
+ 
+     const SceneLock lock(renderParam);
+ 
+-    if (network && !_nodes.empty() && !dirtyResource) {
++    if (network && !_nodes.empty() && !dirtyResource && !_hasHelperNodes) {
+       UpdateParameters(network);
+       _shader->tag_update(lock.scene);
+     }
+@@ -310,6 +383,19 @@ void HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
+     }
+     VtValue value = valueDs->GetValue(0.0f);
+ 
++    /* Handled when building the graph. */
++    if ((nodeDesc.identifier == CyclesMaterialTokens->UsdPreviewSurface &&
++         (paramName == CyclesMaterialTokens->opacityThreshold ||
++          paramName == CyclesMaterialTokens->useSpecularWorkflow ||
++          paramName == CyclesMaterialTokens->specularColor ||
++          paramName == CyclesMaterialTokens->occlusion ||
++          paramName == CyclesMaterialTokens->normal)) ||
++        (nodeDesc.identifier == CyclesMaterialTokens->UsdUVTexture &&
++         (paramName == CyclesMaterialTokens->scale || paramName == CyclesMaterialTokens->bias)))
++    {
++      continue;
++    }
++
+     /* See if the parameter name is in USDPreviewSurface terms, and needs to be converted .*/
+     const UsdToCyclesMapping *inputMapping = nodeDesc.mapping;
+     const std::string inputName = inputMapping ?
+@@ -351,6 +437,26 @@ void HdCyclesMaterial::UpdateParameters(NodeDesc &nodeDesc,
+     }
+ 
+     SetNodeValue(nodeDesc.node, *input, value);
++
++    /* USD image nodes carry the color space (including UsdUVTexture.sourceColorSpace) on the
++     * file name parameter. An explicit Cycles color space wins. */
++    if (value.IsHolding<SdfAssetPath>()) {
++      const SocketType *colorspace = nodeDesc.node->type->find_input(ustring("colorspace"));
++      const HdTokenDataSourceHandle spaceDs = params.Get(paramName).GetColorSpace();
++      if (colorspace && !params.Get(TfToken("colorspace"))) {
++        const std::string space = spaceDs ? spaceDs->GetTypedValue(0.0f).GetString() : "";
++        /* The automatic color space is the null string, which is not the same as "". */
++        const std::string cyclesSpace = CyclesColorSpace(space);
++        nodeDesc.node->set(*colorspace,
++                           cyclesSpace.empty() ? ustring() : ustring(cyclesSpace));
++      }
++      if (nodeDesc.identifier == CyclesMaterialTokens->UsdUVTexture) {
++        /* UsdUVTexture uses the file's values as they are. */
++        if (const SocketType *alpha = nodeDesc.node->type->find_input(ustring("alpha_type"))) {
++          SetNodeValue(nodeDesc.node, *alpha, VtValue(TfToken("channel_packed")));
++        }
++      }
++    }
+   }
+ }
+ 
+@@ -373,7 +479,8 @@ void HdCyclesMaterial::UpdateParameters(HdMaterialNetworkSchema network)
+ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
+                                          HdMaterialNodeSchema nodeSchema,
+                                          const SdfPath &nodePath,
+-                                         ShaderGraph *shaderGraph)
++                                         ShaderGraph *shaderGraph,
++                                         HdMaterialNetworkSchema network)
+ {
+   HdMaterialConnectionVectorContainerSchema conns = nodeSchema.GetInputConnections();
+   for (const TfToken &dstSocketName : conns.GetNames()) {
+@@ -474,13 +581,110 @@ void HdCyclesMaterial::UpdateConnections(NodeDesc &nodeDesc,
+       continue;
+     }
+ 
++    /* Single channel outputs of a texture. */
++    const bool isTexture = srcNodeIt->second.identifier == CyclesMaterialTokens->UsdUVTexture;
++    if (isTexture && output->socket_type.name == "color") {
++      const bool isNormal = nodeDesc.identifier == CyclesMaterialTokens->UsdPreviewSurface &&
++                            dstSocketName == CyclesMaterialTokens->normal;
++      HdMaterialNodeSchema srcSchema = network.GetNodes().Get(connSchema.GetUpstreamNodePath()
++                                                                  ->GetTypedValue(0.0f));
++      const GfVec4f scale = GetNodeParameter(
++          srcSchema, CyclesMaterialTokens->scale, GfVec4f(1.0f));
++      const GfVec4f bias = GetNodeParameter(
++          srcSchema, CyclesMaterialTokens->bias, GfVec4f(0.0f));
++
++      /* Normal map textures are usually scaled to -1..1, the normal map node does that too. */
++      if (!isNormal && (scale != GfVec4f(1.0f) || bias != GfVec4f(0.0f))) {
++        VectorMathNode *const math = shaderGraph->create_node<VectorMathNode>();
++        math->set_math_type(NODE_VECTOR_MATH_MULTIPLY_ADD);
++        math->set_vector2(make_float3(scale[0], scale[1], scale[2]));
++        math->set_vector3(make_float3(bias[0], bias[1], bias[2]));
++        shaderGraph->connect(output, math->input("Vector1"));
++        output = math->output("Vector");
++      }
++
++      if (upstreamOutputName == CyclesMaterialTokens->r ||
++          upstreamOutputName == CyclesMaterialTokens->g ||
++          upstreamOutputName == CyclesMaterialTokens->b)
++      {
++        SeparateColorNode *const separate = shaderGraph->create_node<SeparateColorNode>();
++        shaderGraph->connect(output, separate->input("Color"));
++        output = separate->output(upstreamOutputName == CyclesMaterialTokens->r ? "Red" :
++                                  upstreamOutputName == CyclesMaterialTokens->g ? "Green" :
++                                                                                  "Blue");
++      }
++
++      if (isNormal) {
++        NormalMapNode *const normalMap = shaderGraph->create_node<NormalMapNode>();
++        shaderGraph->connect(output, normalMap->input("Color"));
++        output = normalMap->output("Normal");
++      }
++    }
++
+     shaderGraph->connect(output, input);
+   }
+ }
+ 
++void HdCyclesMaterial::FinalizePreviewSurface(const NodeDesc &nodeDesc,
++                                              HdMaterialNodeSchema nodeSchema,
++                                              ShaderGraph *shaderGraph)
++{
++  PrincipledBsdfNode *const bsdf = static_cast<PrincipledBsdfNode *>(nodeDesc.node);
++
++  /* The default emissive color is black, unlike in Cycles. */
++  ShaderInput *const emission = bsdf->input("Emission Color");
++  const float3 emissionColor = bsdf->get_emission_color();
++  const bool hasEmission = nodeSchema.GetParameters().Get(TfToken("emissiveColor")) &&
++                           !is_zero(emissionColor);
++  if (emission->link || hasEmission) {
++    bsdf->set_emission_strength(1.0f);
++  }
++
++  /* Cutouts. */
++  const float threshold = GetNodeParameter(
++      nodeSchema, CyclesMaterialTokens->opacityThreshold, 0.0f);
++  if (threshold > 0.0f) {
++    ShaderInput *const alpha = bsdf->input("Alpha");
++    if (ShaderOutput *const link = alpha->link) {
++      MathNode *const math = shaderGraph->create_node<MathNode>();
++      /* Opaque for opacity >= threshold, so not (opacity < threshold). */
++      math->set_math_type(NODE_MATH_LESS_THAN);
++      math->set_value2(threshold);
++      MathNode *const invert = shaderGraph->create_node<MathNode>();
++      invert->set_math_type(NODE_MATH_SUBTRACT);
++      invert->set_value1(1.0f);
++      shaderGraph->disconnect(alpha);
++      shaderGraph->connect(link, math->input("Value1"));
++      shaderGraph->connect(math->output("Value"), invert->input("Value2"));
++      shaderGraph->connect(invert->output("Value"), alpha);
++    }
++    else {
++      bsdf->set_alpha(bsdf->get_alpha() >= threshold ? 1.0f : 0.0f);
++    }
++  }
++
++  /* Specular workflow: the specular color is the reflectance at normal incidence, where the
++   * tint multiplies the one of the IOR. */
++  if (GetNodeParameter(nodeSchema, CyclesMaterialTokens->useSpecularWorkflow, 0) == 1) {
++    const GfVec3f specular = GetNodeParameter(
++        nodeSchema, CyclesMaterialTokens->specularColor, GfVec3f(0.0f));
++    if (ShaderInput *const metallic = bsdf->input("Metallic"); metallic->link) {
++      shaderGraph->disconnect(metallic);
++    }
++    bsdf->set_metallic(0.0f);
++    bsdf->set_specular_ior_level(0.5f);
++    const float ior = bsdf->get_ior();
++    const float f0 = sqr((ior - 1.0f) / (ior + 1.0f));
++    if (f0 > 0.0f) {
++      bsdf->set_specular_tint(make_float3(specular[0], specular[1], specular[2]) / f0);
++    }
++  }
++}
++
+ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSchema network)
+ {
+   _nodes.clear();
++  _hasHelperNodes = false;
+ 
+   unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+ 
+@@ -522,6 +726,7 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
+       /* If it's a native Cycles' node-type, just do the lookup now. */
+       if (const NodeType *nodeType = NodeType::find(cyclesType)) {
+         nodeDesc.node = graph->create_node(nodeType);
++        nodeDesc.identifier = nodeTypeIdToken;
+         _nodes.emplace(nodePath, nodeDesc);
+       }
+       else {
+@@ -544,7 +749,12 @@ unique_ptr<ShaderGraph> HdCyclesMaterial::BuildShaderGraph(HdMaterialNetworkSche
+       continue;
+     }
+ 
+-    UpdateConnections(nodeIt->second, nodes.Get(nodeName), nodePath, graph.get());
++    UpdateConnections(nodeIt->second, nodes.Get(nodeName), nodePath, graph.get(), network);
++    if (nodeIt->second.identifier == CyclesMaterialTokens->UsdPreviewSurface) {
++      FinalizePreviewSurface(nodeIt->second, nodes.Get(nodeName), graph.get());
++    }
++    /* These depend on parameter values, which need a new graph when they change. */
++    _hasHelperNodes |= nodeIt->second.mapping != nullptr;
+   }
+ 
+   /* Finally connect the terminals to the graph output (Surface, Volume, Displacement). */
+diff --git a/src/hydra/material.h b/src/hydra/material.h
+index 7e00ba9b1..b6bfe7287 100644
+--- a/src/hydra/material.h
++++ b/src/hydra/material.h
+@@ -38,6 +38,8 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
+   struct NodeDesc {
+     CCL_NS::ShaderNode *node;
+     const class UsdToCyclesMapping *mapping;
++    /* Identifier of the node in the material network. */
++    PXR_NS::TfToken identifier;
+   };
+ 
+   void UpdateParameters(NodeDesc &nodeDesc,
+@@ -49,11 +51,19 @@ class HdCyclesMaterial final : public PXR_NS::HdMaterial {
+   void UpdateConnections(NodeDesc &nodeDesc,
+                          PXR_NS::HdMaterialNodeSchema nodeSchema,
+                          const PXR_NS::SdfPath &nodePath,
+-                         CCL_NS::ShaderGraph *shaderGraph);
++                         CCL_NS::ShaderGraph *shaderGraph,
++                         PXR_NS::HdMaterialNetworkSchema network);
++
++  /* Finish the setup of a UsdPreviewSurface once its inputs are set and connected. */
++  void FinalizePreviewSurface(const NodeDesc &nodeDesc,
++                              PXR_NS::HdMaterialNodeSchema nodeSchema,
++                              CCL_NS::ShaderGraph *shaderGraph);
+ 
+   unique_ptr<CCL_NS::ShaderGraph> BuildShaderGraph(PXR_NS::HdMaterialNetworkSchema network);
+ 
+   CCL_NS::Shader *_shader = nullptr;
++  /* Nodes were added to the graph that depend on parameter values. */
++  bool _hasHelperNodes = false;
+   std::unordered_map<PXR_NS::SdfPath, NodeDesc, PXR_NS::SdfPath::Hash> _nodes;
+ };
+ 

@@ -1,0 +1,25 @@
+Summary: Meshes without normals look faceted or smooth the same way as in Karma.
+Respect the subdivision scheme when choosing smooth or flat shading.
+Polygonal and bilinear meshes without authored normals are faceted, as in Karma.
+
+diff --git a/src/hydra/mesh.cpp b/src/hydra/mesh.cpp
+index 30c3143f8..55b43d6e9 100644
+--- a/src/hydra/mesh.cpp
++++ b/src/hydra/mesh.cpp
+@@ -570,7 +570,15 @@ void HdCyclesMesh::PopulateTopology(HdSceneDelegate *sceneDelegate)
+     _geom->set_subdivision_type(Mesh::SUBDIVISION_NONE);
+   }
+ 
+-  const bool smooth = !flatShadingEnabled;
++  /* Smooth shade Catmull-Clark meshes (refined or not) and meshes with authored normals.
++   * Polygonal and bilinear meshes without normals are faceted. */
++  bool smooth = !flatShadingEnabled;
++  if (subdivScheme != PxOsdOpenSubdivTokens->catmullClark) {
++    const HdInterpolation normalsInterpolation = ReadPrimvarInterpolation(
++        HdPrimvarsSchema::GetFromParent(prim.dataSource), HdTokens->normals);
++    smooth &= normalsInterpolation != HdInterpolationCount &&
++              normalsInterpolation != HdInterpolationUniform;
++  }
+   const bool subdivision = _geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE;
+ 
+   // Initialize lookup table from polygon face to material shader index

@@ -1,0 +1,128 @@
+Summary: Houdini 21.0 support: MaterialX and Karma materials work in Houdini 21's husk, which registers no MaterialX shader definitions and answers a missing material context with the universal network.
+Houdini 21.0 support.
+
+The plugin builds against Houdini 21.0 (USD 25.05, Python 3.11, MaterialX 1.39.3) as it is. With it,
+the regression tests showed three differences, all in materials:
+
+- HdMaterialSchema::GetMaterialNetwork(context) of USD 25.05 returns the universal network when the
+  material has no network for that context, so every material looked like it had a Cycles network
+  and its UsdPreviewSurface was used instead of the MaterialX (mtlx) or Karma (kma) network. A
+  context is now used only when the material has it.
+- Houdini 21's husk registers Karma's shader definitions but not USD's MaterialX discovery, so Sdr
+  has no MaterialX definition of the ND_ nodes (or only Karma's, without MaterialX's family and
+  defaults). The family and the input defaults then come from MaterialX's own node definitions,
+  which the plugin already loads from Houdini's houdini/materialx folder.
+- The delegate asks for the mtlx and kma material contexts besides cycles (Houdini 22 hands over
+  all contexts anyway).
+
+All 31 regression tests and the framing cases pass with Houdini 21.0.792 and Houdini 22.0.459. The
+plugin built with 21.0.792 loads in 21.0.440, 21.0.512 and 21.0.671 too: all 21.0 builds have the
+same USD, Python and library versions.
+
+diff --git a/src/hydra/material.cpp b/src/hydra/material.cpp
+--- a/src/hydra/material.cpp
++++ b/src/hydra/material.cpp
+@@ -316,8 +316,15 @@
+     const HdContainerDataSourceHandle &primDs = prim.dataSource;
+ 
+     HdMaterialSchema matSchema = HdMaterialSchema::GetFromParent(primDs);
+-    /* Prefer cycles network if it exists, then MaterialX, then the universal network. */
+-    HdMaterialNetworkSchema network = matSchema.GetMaterialNetwork(CyclesMaterialTokens->cycles);
++    /* Prefer cycles network if it exists, then MaterialX, then the universal network. Only a
++     * context the material has: USD 25.05 (Houdini 21) answers a missing one with the universal
++     * network. */
++    const HdContainerDataSourceHandle contexts = matSchema.GetContainer();
++    const auto contextNetwork = [&](const TfToken &context) {
++      return (contexts && contexts->Get(context)) ? matSchema.GetMaterialNetwork(context) :
++                                                    HdMaterialNetworkSchema(nullptr);
++    };
++    HdMaterialNetworkSchema network = contextNetwork(CyclesMaterialTokens->cycles);
+     const bool hasCyclesNetwork = bool(network);
+     if (!network) {
+       network = matSchema.GetMaterialNetwork();
+@@ -328,9 +335,8 @@
+     if (!hasCyclesNetwork) {
+       const TfToken contexts[] = {TfToken("mtlx"), TfToken("kma"), TfToken()};
+       for (const TfToken &context : contexts) {
+-        HdMaterialNetworkSchema materialX = context.IsEmpty() ?
+-                                                network :
+-                                                matSchema.GetMaterialNetwork(context);
++        HdMaterialNetworkSchema materialX = context.IsEmpty() ? network :
++                                                                contextNetwork(context);
+         if (materialX && IsMaterialXNetwork(materialX)) {
+           materialXGraph = BuildMaterialXGraph(materialX, id, &hasDisplacement);
+           if (materialXGraph) {
+diff --git a/src/hydra/materialx.cpp b/src/hydra/materialx.cpp
+--- a/src/hydra/materialx.cpp
++++ b/src/hydra/materialx.cpp
+@@ -305,6 +305,9 @@
+     int n = 1;
+     HdMaterialNodeSchema schema{nullptr};
+     SdrShaderNodeConstPtr sdr = nullptr;
++    /* MaterialX's own definition, when Sdr has none (Houdini 21's husk registers no MaterialX
++     * discovery plugin). */
++    mx::NodeDefPtr def;
+   };
+ 
+   NodeInfo Info(const TfToken &node);
+@@ -443,9 +446,22 @@
+     }
+     return info;
+   }
+-  if (!info.sdr && TfStringStartsWith(info.id, "ND_")) {
+-    const size_t end = info.id.find('_', 3);
+-    info.family = info.id.substr(3, end == std::string::npos ? end : end - 3);
++  /* A MaterialX node that Sdr knows only from another parser (Houdini 21's husk has Karma's but
++   * no MaterialX discovery): MaterialX's own definition gives the family and the defaults. */
++  if (TfStringStartsWith(info.id, "ND_") &&
++      (!info.sdr || info.sdr->GetSourceType() != TfToken("mtlx")))
++  {
++    if (const mx::DocumentPtr library = MaterialXLibrary()) {
++      info.def = library->getNodeDef(info.id);
++    }
++    if (info.def) {
++      info.family = info.def->getNodeString();
++      info.sdr = nullptr;
++    }
++    else if (!info.sdr) {
++      const size_t end = info.id.find('_', 3);
++      info.family = info.id.substr(3, end == std::string::npos ? end : end - 3);
++    }
+   }
+ 
+   /* The last type in the identifier is the one of the output. */
+@@ -501,6 +517,11 @@
+       return input->GetDefaultValue();
+     }
+   }
++  else if (node.def) {
++    if (mx::InputPtr input = node.def->getActiveInput(name)) {
++      return MaterialXToVt(input->getValue());
++    }
++  }
+   return VtValue();
+ }
+ 
+diff --git a/src/hydra/render_delegate.cpp b/src/hydra/render_delegate.cpp
+--- a/src/hydra/render_delegate.cpp
++++ b/src/hydra/render_delegate.cpp
+@@ -37,6 +37,8 @@
+ // clang-format off
+ TF_DEFINE_PRIVATE_TOKENS(_tokens,
+     (cycles)
++    (mtlx)
++    (kma)
+     (openvdbAsset)
+ );
+ // clang-format on
+@@ -402,7 +404,9 @@
+ 
+ TfTokenVector HdCyclesDelegate::GetMaterialRenderContexts() const
+ {
+-  return {_tokens->cycles};
++  // MaterialX and Karma outputs too: Houdini 21 hands the delegate only the networks of the
++  // contexts it asks for (Houdini 22 hands it all of them), see HdCyclesMaterial::Sync
++  return {_tokens->cycles, _tokens->mtlx, _tokens->kma};
+ }
+ 
+ VtDictionary HdCyclesDelegate::GetRenderStats() const

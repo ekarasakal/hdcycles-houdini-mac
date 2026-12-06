@@ -1,0 +1,103 @@
+Summary: Uses per-face and per-corner normals from Houdini instead of dropping them.
+Face-varying and uniform normals are stored as corner normals instead of being ignored, with motion steps when deformation blur is on.
+
+diff --git a/src/hydra/mesh.cpp b/src/hydra/mesh.cpp
+index c48b33ffb..f888b7ee9 100644
+--- a/src/hydra/mesh.cpp
++++ b/src/hydra/mesh.cpp
+@@ -264,6 +264,7 @@ void HdCyclesMesh::PopulatePoints(HdSceneDelegate *sceneDelegate)
+ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
+ {
+   _geom->attributes.remove(ATTR_STD_VERTEX_NORMAL);
++  _geom->attributes.remove(ATTR_STD_CORNER_NORMAL);
+ 
+   // Authored normals should only exist on triangle meshes
+   if (_geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE) {
+@@ -296,10 +297,6 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
+       N[i] = packed_normal(make_float3(constantNormal[0], constantNormal[1], constantNormal[2]));
+     }
+   }
+-  else if (interpolation == HdInterpolationUniform) {
+-    TF_VERIFY(normals.size() == static_cast<size_t>(_topology.GetNumFaces()));
+-    /* Nothing to do, face normals are computed on demand in the kernel. */
+-  }
+   else if (interpolation == HdInterpolationVertex || interpolation == HdInterpolationVarying) {
+     TF_VERIFY(normals.size() == static_cast<size_t>(_topology.GetNumPoints()) &&
+               static_cast<size_t>(_topology.GetNumPoints()) == _geom->num_verts());
+@@ -331,19 +328,67 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
+       }
+     }
+   }
+-  else if (interpolation == HdInterpolationFaceVarying) {
+-    TF_VERIFY(normals.size() == static_cast<size_t>(_topology.GetNumFaceVaryings()));
++  else if (interpolation == HdInterpolationFaceVarying ||
++           interpolation == HdInterpolationUniform)
++  {
++    /* Convert to one normal per triangle corner. */
++    const bool uniform = interpolation == HdInterpolationUniform;
++    const size_t numCorners = _geom->num_triangles() * 3;
++    const auto triangulate = [&](const VtValue &src) -> VtVec3fArray {
++      VtValue dst;
++      if (uniform) {
++        if (src.GetArraySize() < size_t(_topology.GetNumFaces())) {
++          return VtVec3fArray();
++        }
++        dst = ComputeTriangulatedUniformPrimvar(src, HdTypeFloatVec3, _primitiveParams);
++        const VtVec3fArray faceNormals = dst.GetWithDefault<VtVec3fArray>();
++        VtVec3fArray corners(faceNormals.size() * 3);
++        for (size_t i = 0; i < corners.size(); ++i) {
++          corners[i] = faceNormals[i / 3];
++        }
++        dst = VtValue(std::move(corners));
++      }
++      else {
++        if (src.GetArraySize() < size_t(_topology.GetNumFaceVaryings())) {
++          return VtVec3fArray();
++        }
++        dst = ComputeTriangulatedFaceVaryingPrimvar(src, HdTypeFloatVec3, _util);
++      }
++      return dst.GetWithDefault<VtVec3fArray>();
++    };
++    const auto store = [&](const VtVec3fArray &src, packed_normal *dst) {
++      for (size_t i = 0; i < numCorners; ++i) {
++        dst[i] = packed_normal(make_float3(src[i][0], src[i][1], src[i][2]));
++      }
++    };
+ 
+-    // TODO: Cycles has no per-corner normals, so ignore until supported.
+-#if 0
+-    if (!_util.ComputeTriangulatedFaceVaryingPrimvar(
+-            normals.data(), normals.size(), HdTypeFloatVec3, &value))
+-    {
++    const VtVec3fArray corners = triangulate(value);
++    if (corners.size() != numCorners || numCorners == 0) {
++      TF_WARN("Invalid normals data for %s", GetId().GetText());
+       return;
+     }
+ 
+-    const auto &normalsTriangulated = value.UncheckedGet<VtVec3fArray>();
+-#endif
++    Attribute *const attr_N = _geom->attributes.add(ATTR_STD_CORNER_NORMAL);
++    store(corners, attr_N->data_for_write<packed_normal>());
++
++    const HdCyclesMotion &motion =
++        static_cast<HdCyclesSession *>(
++            sceneDelegate->GetRenderIndex().GetRenderDelegate()->GetRenderParam())
++            ->motion;
++    if (motion.steps && _geom->get_motion_steps() == motion.steps) {
++      attr_N->add_motion(_geom);
++      const auto normalsDs = primvars.GetPrimvar(HdTokens->normals).GetPrimvarValue();
++      for (int step = 0; step < motion.steps; ++step) {
++        const VtValue sample = normalsDs->GetValue(motion.Time(step));
++        VtVec3fArray stepCorners;
++        if (sample.IsHolding<VtVec3fArray>()) {
++          stepCorners = triangulate(sample);
++        }
++        const int attrStep = attr_N->time_step_to_attr_step(step, motion.steps);
++        store((stepCorners.size() == numCorners) ? stepCorners : corners,
++              attr_N->data_for_write<packed_normal>(attrStep));
++      }
++    }
+   }
+ }
+ 

@@ -1,0 +1,314 @@
+Summary: Point instancer values per instance (colour and any other primvar) reach the shaders, and instances are mapped correctly for light linking.
+hydra: per-instance primvars and categories.
+
+Instance rate primvars of a point instancer (displayColor, Cd, any float, vector or color
+primvar), other than the instance transforms, become object attributes of each Cycles instance,
+so a primvar reader on the prototype's material sees the instance's value when the prototype has
+no primvar of that name. Nested instancers add theirs; the innermost wins.
+
+HdCyclesInstancer::ComputeInstanceLevels gives, for each instance in the order of
+ComputeInstanceTransforms, its index in its instancer and in each parent instancer, so that the
+values (and the instance categories of light linking, patch 0024) follow the instancer's
+protoIndices and nesting instead of assuming one prototype.
+diff --git a/src/hydra/geometry.inl b/src/hydra/geometry.inl
+--- a/src/hydra/geometry.inl
++++ b/src/hydra/geometry.inl
+@@ -15,7 +15,6 @@
+ #include "util/hash.h"
+ 
+ #include <pxr/imaging/hd/categoriesSchema.h>
+-#include <pxr/imaging/hd/instanceCategoriesSchema.h>
+ #include <pxr/imaging/hd/materialBindingSchema.h>
+ #include <pxr/imaging/hd/materialBindingsSchema.h>
+ #include <pxr/imaging/hd/primOriginSchema.h>
+@@ -193,36 +192,90 @@
+     }
+   }
+ 
+-  // Light and shadow linking: the categories this prim is in, plus those of each instance
++  // Per instance values: light linking categories (the prim's plus those of its instances) and
++  // instance rate primvars of the instancers, which shaders read as object attributes
+   if (*dirtyBits & (HdChangeTracker::DirtyCategories | HdChangeTracker::DirtyTransform |
+-                    HdChangeTracker::DirtyInstancer | HdChangeTracker::DirtyInstanceIndex))
++                    HdChangeTracker::DirtyInstancer | HdChangeTracker::DirtyInstanceIndex |
++                    HdChangeTracker::DirtyPrimvar))
+   {
+-    const VtArray<TfToken> own = HdCategoriesSchema::GetFromParent(primDs).GetIncludedCategoryNames();
+-    HdVectorDataSourceHandle perInstance;
+-    const SdfPath &instancerId = Base::GetInstancerId();
+-    if (!instancerId.IsEmpty()) {
+-      const HdSceneIndexPrim instancerPrim = GetPrim(sceneDelegate, instancerId);
+-      const auto *const instancer = sceneDelegate->GetRenderIndex().GetInstancer(instancerId);
+-      /* Instance i is instance i of the instancer only without nested instancers. */
+-      if (instancer && instancer->GetParentId().IsEmpty()) {
+-        perInstance =
+-            HdInstanceCategoriesSchema::GetFromParent(instancerPrim.dataSource).GetCategoriesValues();
+-      }
+-      if (perInstance && perInstance->GetNumElements() != _instances.size()) {
+-        perInstance = nullptr;
++    const VtArray<TfToken> own =
++        HdCategoriesSchema::GetFromParent(primDs).GetIncludedCategoryNames();
++    std::vector<HdCyclesInstancer::InstanceLevel> levels;
++    if (auto *const instancer = static_cast<HdCyclesInstancer *>(
++            sceneDelegate->GetRenderIndex().GetInstancer(Base::GetInstancerId())))
++    {
++      levels = instancer->ComputeInstanceLevels(id);
++      if (!levels.empty() && levels.front().index.size() != _instances.size()) {
++        levels.clear();
+       }
+     }
++
++    std::vector<std::vector<VtArray<TfToken>>> levelCategories;
++    for (const auto &level : levels) {
++      levelCategories.push_back(level.instancer->ReadInstanceCategories());
++    }
+     HdCyclesSession *const session = static_cast<HdCyclesSession *>(renderParam);
+     for (size_t i = 0; i < _instances.size(); ++i) {
+       std::vector<TfToken> categories(own.begin(), own.end());
+-      if (perInstance) {
+-        const VtArray<TfToken> extra =
+-            HdCategoriesSchema(HdContainerDataSource::Cast(perInstance->GetElement(i)))
+-                .GetIncludedCategoryNames();
+-        categories.insert(categories.end(), extra.begin(), extra.end());
++      for (size_t l = 0; l < levels.size(); ++l) {
++        const int index = levels[l].index[i];
++        if (index >= 0 && size_t(index) < levelCategories[l].size()) {
++          const VtArray<TfToken> &extra = levelCategories[l][index];
++          categories.insert(categories.end(), extra.begin(), extra.end());
++        }
+       }
+       session->SetObjectCategories(_instances[i], std::move(categories));
+     }
++
++    /* The first object attribute is the instanceId, see InitializeInstance(). */
++    for (Object *instance : _instances) {
++      instance->attributes.resize(1);
++    }
++    std::set<TfToken> seen; /* the innermost instancer's value wins */
++    for (const auto &level : levels) {
++      TfTokenVector roles;
++      const auto primvars = level.instancer->ReadInstancePrimvars(&roles);
++      for (size_t p = 0; p < primvars.size(); ++p) {
++        const auto &[name, value] = primvars[p];
++        if (!seen.insert(name).second) {
++          continue;
++        }
++        const bool color = roles[p] == HdPrimvarRoleTokens->color;
++        const auto set = [&](const auto &array, const TypeDesc type, auto convert) {
++          for (size_t i = 0; i < _instances.size(); ++i) {
++            const int index = level.index[i];
++            if (index >= 0 && size_t(index) < array.size()) {
++              const auto v = convert(array[index]);
++              _instances[i]->attributes.emplace_back(name.GetString(), type, 1, &v);
++            }
++          }
++        };
++        if (value.IsHolding<VtFloatArray>()) {
++          set(value.UncheckedGet<VtFloatArray>(), TypeFloat, [](float v) { return v; });
++        }
++        else if (value.IsHolding<VtDoubleArray>()) {
++          set(value.UncheckedGet<VtDoubleArray>(), TypeFloat, [](double v) { return float(v); });
++        }
++        else if (value.IsHolding<VtIntArray>()) {
++          set(value.UncheckedGet<VtIntArray>(), TypeFloat, [](int v) { return float(v); });
++        }
++        else if (value.IsHolding<VtVec2fArray>()) {
++          set(value.UncheckedGet<VtVec2fArray>(), TypeFloat2, [](const GfVec2f &v) {
++            return make_float2(v[0], v[1]);
++          });
++        }
++        else if (value.IsHolding<VtVec3fArray>()) {
++          set(value.UncheckedGet<VtVec3fArray>(),
++              color ? TypeColor : TypeVector,
++              [](const GfVec3f &v) { return make_float3(v[0], v[1], v[2]); });
++        }
++        else if (value.IsHolding<VtVec4fArray>()) {
++          set(value.UncheckedGet<VtVec4fArray>(), TypeFloat4, [](const GfVec4f &v) {
++            return make_float4(v[0], v[1], v[2], v[3]);
++          });
++        }
++      }
++    }
+   }
+ 
+   // Cryptomatte name, where the prim is in the scene also when it is instanced
+diff --git a/src/hydra/instancer.cpp b/src/hydra/instancer.cpp
+--- a/src/hydra/instancer.cpp
++++ b/src/hydra/instancer.cpp
+@@ -6,9 +6,16 @@
+ #include "hydra/instancer.h"
+ #include "hydra/util.h"
+ 
++#include <pxr/base/tf/stringUtils.h>
++
++#include <algorithm>
++#include <iterator>
++
+ #include <pxr/base/gf/quatd.h>
+ #include <pxr/base/gf/quatf.h>
+ #include <pxr/base/gf/quath.h>
++#include <pxr/imaging/hd/categoriesSchema.h>
++#include <pxr/imaging/hd/instanceCategoriesSchema.h>
+ #include <pxr/imaging/hd/instancedBySchema.h>
+ #include <pxr/imaging/hd/instancerTopologySchema.h>
+ #include <pxr/imaging/hd/primvarSchema.h>
+@@ -168,17 +175,7 @@
+   /* Recurse into the parent instancer. */
+   VtMatrix4dArray resultTransforms;
+ 
+-  HdInstancedBySchema instancedBy = HdInstancedBySchema::GetFromParent(prim.dataSource);
+-  SdfPath parentId;
+-  if (auto pathsDs = instancedBy.GetPaths()) {
+-    const VtArray<SdfPath> parentPaths = pathsDs->GetTypedValue(0.0f);
+-    if (!parentPaths.empty()) {
+-      parentId = parentPaths.front();
+-    }
+-  }
+-  if (parentId.IsEmpty()) {
+-    parentId = GetParentId();
+-  }
++  const SdfPath parentId = ParentInstancerId();
+ 
+   if (!parentId.IsEmpty()) {
+     auto *const parentInstancer = static_cast<HdCyclesInstancer *>(
+@@ -196,4 +193,97 @@
+   return transforms;
+ }
+ 
++SdfPath HdCyclesInstancer::ParentInstancerId() const
++{
++  const HdSceneIndexPrim prim = GetPrim(GetDelegate(), GetId());
++  HdInstancedBySchema instancedBy = HdInstancedBySchema::GetFromParent(prim.dataSource);
++  if (auto pathsDs = instancedBy.GetPaths()) {
++    const VtArray<SdfPath> parentPaths = pathsDs->GetTypedValue(0.0f);
++    if (!parentPaths.empty()) {
++      return parentPaths.front();
++    }
++  }
++  return GetParentId();
++}
++
++std::vector<HdCyclesInstancer::InstanceLevel> HdCyclesInstancer::ComputeInstanceLevels(
++    const SdfPath &prototypeId)
++{
++  HdSceneDelegate *const sceneDelegate = GetDelegate();
++  const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
++  HdInstancerTopologySchema topology = HdInstancerTopologySchema::GetFromParent(prim.dataSource);
++  const VtIntArray local = topology ? topology.ComputeInstanceIndicesForProto(prototypeId) :
++                                      VtIntArray();
++
++  const SdfPath parentId = ParentInstancerId();
++  auto *const parent = parentId.IsEmpty() ?
++                           nullptr :
++                           static_cast<HdCyclesInstancer *>(
++                               sceneDelegate->GetRenderIndex().GetInstancer(parentId));
++  if (!parent) {
++    return {InstanceLevel{this, std::vector<int>(local.begin(), local.end())}};
++  }
++
++  /* As in ComputeInstanceTransforms: every local instance in every parent instance. */
++  const std::vector<InstanceLevel> parentLevels = parent->ComputeInstanceLevels(GetId());
++  const size_t count = parentLevels.empty() ? 0 : parentLevels.front().index.size();
++  std::vector<InstanceLevel> levels;
++  levels.push_back(InstanceLevel{this, std::vector<int>(count * local.size())});
++  for (size_t p = 0; p < count; ++p) {
++    std::copy(local.begin(), local.end(), levels[0].index.begin() + p * local.size());
++  }
++  for (const InstanceLevel &parentLevel : parentLevels) {
++    InstanceLevel level{parentLevel.instancer, std::vector<int>(count * local.size())};
++    for (size_t p = 0; p < count; ++p) {
++      std::fill_n(level.index.begin() + p * local.size(), local.size(), parentLevel.index[p]);
++    }
++    levels.push_back(std::move(level));
++  }
++  return levels;
++}
++
++std::vector<std::pair<TfToken, VtValue>> HdCyclesInstancer::ReadInstancePrimvars(
++    TfTokenVector *roles) const
++{
++  static const TfToken skip[] = {HdInstancerTokens->instanceTranslations,
++                                 HdInstancerTokens->instanceRotations,
++                                 HdInstancerTokens->instanceScales,
++                                 HdInstancerTokens->instanceTransforms,
++                                 TfToken("velocities"),
++                                 TfToken("accelerations"),
++                                 TfToken("angularVelocities")};
++  std::vector<std::pair<TfToken, VtValue>> result;
++  const HdSceneIndexPrim prim = GetPrim(GetDelegate(), GetId());
++  const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
++  for (const TfToken &name : PrimvarNamesAtInterpolation(primvars, HdInterpolationInstance)) {
++    if (std::find(std::begin(skip), std::end(skip), name) != std::end(skip) ||
++        TfStringStartsWith(name.GetString(), "__"))
++    {
++      continue;
++    }
++    VtValue value = ReadPrimvar(primvars, name);
++    if (value.IsArrayValued()) {
++      result.emplace_back(name, std::move(value));
++      roles->push_back(ReadPrimvarRole(primvars, name));
++    }
++  }
++  return result;
++}
++
++std::vector<VtArray<TfToken>> HdCyclesInstancer::ReadInstanceCategories() const
++{
++  std::vector<VtArray<TfToken>> result;
++  const HdSceneIndexPrim prim = GetPrim(GetDelegate(), GetId());
++  if (HdVectorDataSourceHandle values =
++          HdInstanceCategoriesSchema::GetFromParent(prim.dataSource).GetCategoriesValues())
++  {
++    result.resize(values->GetNumElements());
++    for (size_t i = 0; i < result.size(); ++i) {
++      result[i] = HdCategoriesSchema(HdContainerDataSource::Cast(values->GetElement(i)))
++                      .GetIncludedCategoryNames();
++    }
++  }
++  return result;
++}
++
+ HDCYCLES_NAMESPACE_CLOSE_SCOPE
+diff --git a/src/hydra/instancer.h b/src/hydra/instancer.h
+--- a/src/hydra/instancer.h
++++ b/src/hydra/instancer.h
+@@ -13,6 +13,9 @@
+ #include <pxr/base/vt/array.h>
+ #include <pxr/imaging/hd/instancer.h>
+ 
++#include <utility>
++#include <vector>
++
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+ class HdCyclesInstancer final : public PXR_NS::HdInstancer {
+@@ -28,6 +31,21 @@
+                                                     float time,
+                                                     double fps);
+ 
++  /* Where each instance of the prototype, in the order of ComputeInstanceTransforms, comes from:
++   * one level for this instancer and one for each parent, each with the instance's index in that
++   * instancer. */
++  struct InstanceLevel {
++    HdCyclesInstancer *instancer;
++    std::vector<int> index;
++  };
++  std::vector<InstanceLevel> ComputeInstanceLevels(const PXR_NS::SdfPath &prototypeId);
++
++  /* Instance rate primvars other than the instance transforms, by name. */
++  std::vector<std::pair<PXR_NS::TfToken, PXR_NS::VtValue>> ReadInstancePrimvars(
++      PXR_NS::TfTokenVector *roles) const;
++  /* Categories (light linking) of each instance of this instancer; empty if there are none. */
++  std::vector<PXR_NS::VtArray<PXR_NS::TfToken>> ReadInstanceCategories() const;
++
+  private:
+   struct Primvars {
+     PXR_NS::VtVec3fArray translate;
+@@ -37,6 +55,7 @@
+   };
+ 
+   Primvars ReadPrimvars(float time, double fps) const;
++  PXR_NS::SdfPath ParentInstancerId() const;
+ 
+ };
+ 

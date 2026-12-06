@@ -1,0 +1,519 @@
+Summary: Tumble pivot, pan and the selection outline in the viewport work as with Karma.
+Viewport navigation and selection highlighting as with Karma.
+
+The depth AOV is the camera space distance again, and UsdRenderers.json says "depthstyle":
+"linear". Houdini's view tools (tumble pivot, pan speed) read it as linear depth whatever the
+depthstyle, so the NDC depth of patch 0017 put the pivot at the camera.
+
+primId and instanceId come from the object id pass, which only the first sample writes. Every
+Cycles object gets its own pass id, which the output driver maps back to the Hydra prim and
+instance, reading the pass once per update and in parallel. The instanceId AOV pass was blended
+at edges and one off. UsdRenderers.json sets "needsselection", without which Houdini draws no
+selection outline. HDCYCLES_DEBUG_CAMERA also prints the copy time of each AOV.
+
+--- a/src/hydra/geometry.h
++++ b/src/hydra/geometry.h
+@@ -38,6 +38,11 @@
+ 
+   CyclesBase *_geom = nullptr;
+   std::vector<CCL_NS::Object *> _instances;
++  /* First object pass id of the instances, see HdCyclesSession::ReservePassIds() */
++  int _passIdFirst = 0;
++  int _passIdPrim = -1;
++  bool _passIdInstanced = false;
++  void UpdatePassIds(PXR_NS::HdRenderParam *renderParam, bool instanced);
+ 
+  private:
+   void Initialize(PXR_NS::HdRenderParam *renderParam);
+--- a/src/hydra/geometry.inl
++++ b/src/hydra/geometry.inl
+@@ -108,10 +108,7 @@
+   }
+ 
+   if (HdChangeTracker::IsPrimIdDirty(*dirtyBits, id)) {
+-    // This needs to be corrected in the AOV
+-    for (Object *instance : _instances) {
+-      instance->set_pass_id(Base::GetPrimId() + 1);
+-    }
++    UpdatePassIds(renderParam, _passIdInstanced);
+   }
+ 
+   if (HdChangeTracker::IsTransformDirty(*dirtyBits, id) ||
+@@ -149,6 +146,10 @@
+       InitializeInstance(static_cast<int>(i));
+     }
+ 
++    if (newSize != oldSize || bool(instancer) != _passIdInstanced || _passIdFirst == 0) {
++      UpdatePassIds(renderParam, instancer != nullptr);
++    }
++
+     // Sample transforms over time. Instances that appear or disappear have no motion.
+     std::vector<GfMatrix4d> geomSteps;
+     std::vector<VtMatrix4dArray> instanceSteps;
+@@ -182,9 +183,10 @@
+       }
+       instance->set_motion(instanceMotion);
+ 
+-      // The first object attribute is the instanceId, see InitializeInstance()
++      // The first object attribute is the instanceId, see InitializeInstance(). It is stored
++      // plus one like the object pass id, so that 0 (nothing hit) becomes -1 in the AOV.
+       instance->attributes.front() = ParamValue(HdAovTokens->instanceId.GetString(),
+-                                                instancer ? static_cast<float>(i) : -1.0f);
++                                                instancer ? static_cast<float>(i + 1) : 0.0f);
+     }
+   }
+ 
+@@ -248,11 +250,32 @@
+   }
+   _instances.clear();
+   _instances.shrink_to_fit();
++  if (_passIdFirst) {
++    static_cast<HdCyclesSession *>(renderParam)->ReleasePassIds(_passIdFirst);
++    _passIdFirst = 0;
++  }
+ 
+   _geom = nullptr;
+ }
+ 
+ template<typename Base, typename CyclesBase>
++void HdCyclesGeometry<Base, CyclesBase>::UpdatePassIds(HdRenderParam *renderParam,
++                                                       const bool instanced)
++{
++  HdCyclesSession *const session = static_cast<HdCyclesSession *>(renderParam);
++  if (_passIdFirst) {
++    session->ReleasePassIds(_passIdFirst);
++  }
++  _passIdInstanced = instanced;
++  _passIdPrim = Base::GetPrimId();
++  _passIdFirst = session->ReservePassIds(
++      _passIdPrim, std::max(int(_instances.size()), 1), instanced);
++  for (size_t i = 0; i < _instances.size(); ++i) {
++    _instances[i]->set_pass_id(_passIdFirst + int(i));
++  }
++}
++
++template<typename Base, typename CyclesBase>
+ void HdCyclesGeometry<Base, CyclesBase>::Initialize(HdRenderParam *renderParam)
+ {
+   if (_geom) {
+@@ -277,12 +300,12 @@
+   instance->set_geometry(_geom);
+ 
+   // Value is set in Sync()
+-  instance->attributes.emplace_back(HdAovTokens->instanceId.GetString(), -1.0f);
++  instance->attributes.emplace_back(HdAovTokens->instanceId.GetString(), 0.0f);
+ 
+   instance->set_color(make_float3(_displayColor[0], _displayColor[1], _displayColor[2]));
+   instance->set_random_id(hash_uint2(hash_string(_geom->name.c_str()), index));
+   instance->set_visibility(Base::IsVisible() ? PATH_RAY_VISIBILITY_OBJECT_ALL : 0);
+-  instance->set_pass_id(Base::GetPrimId() + 1);
++  // The pass id is set by UpdatePassIds()
+ }
+ 
+ template<typename Base, typename CyclesBase>
+--- a/src/hydra/output_driver.cpp
++++ b/src/hydra/output_driver.cpp
+@@ -12,6 +12,7 @@
+ #include <chrono>
+ #include <cstdio>
+ #include <cstdlib>
++#include <string>
+ 
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+@@ -32,27 +33,6 @@
+   }
+ }
+ 
+-/* Camera space distance to Hydra's depth: NDC z mapped to [0, 1], 1 where nothing was hit. */
+-void HdCyclesOutputDriver::DepthToNdc(float *depth, const size_t count) const
+-{
+-  GfMatrix4d p;
+-  if (!_renderParam->GetDepthProjection(&p)) {
+-    return;
+-  }
+-  const bool perspective = p[2][3] != 0.0;
+-  for (size_t i = 0; i < count; ++i) {
+-    const double d = depth[i];
+-    if (!(d > 0.0) || d >= 1e9) {
+-      depth[i] = 1.0f;
+-      continue;
+-    }
+-    /* The point is at z = -d in view space */
+-    const double z = -d * p[2][2] + p[3][2];
+-    const double w = perspective ? -d * p[2][3] + p[3][3] : 1.0;
+-    depth[i] = float(std::clamp(0.5 * (z / w) + 0.5, 0.0, 1.0));
+-  }
+-}
+-
+ bool HdCyclesOutputDriver::update_render_tile(const Tile &tile)
+ {
+   static const bool debug = getenv("HDCYCLES_DEBUG_CAMERA") != nullptr;
+@@ -66,6 +46,7 @@
+     const Tile &tile;
+     HdCyclesSession *param;
+     double (*clock)();
++    std::string parts;
+     ~Report()
+     {
+       if (start == 0.0) {
+@@ -74,21 +55,40 @@
+       const double end = clock();
+       const double reset = param->resetTime.exchange(0.0);
+       fprintf(stderr,
+-              "hdCycles update: %.3f %dx%d copy %.1f ms%s",
++              "hdCycles update: %.3f %dx%d copy %.1f ms (%s)%s",
+               end,
+               tile.size.x,
+               tile.size.y,
+               (end - start) * 1000.0,
++              parts.c_str(),
+               reset > 0.0 ? "" : "\n");
+       if (reset > 0.0) {
+         fprintf(stderr, ", first image %.1f ms after reset\n", (end - reset) * 1000.0);
+       }
+     }
+-  } report{start, tile, _renderParam, +now};
++  } report{start, tile, _renderParam, +now, {}};
+ 
+   std::vector<float> pixels;
++  // primId and instanceId both come from the object id pass (named primId), read once
++  std::vector<float> objectIds;
++  int objectIdsRead = 0; /* 1: read, -1: missing */
+ 
+   for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindings()) {
++    // Time of each AOV for HDCYCLES_DEBUG_CAMERA
++    struct Part {
++      Report &report;
++      const TfToken &name;
++      double start;
++      ~Part()
++      {
++        if (start != 0.0) {
++          char text[64];
++          snprintf(text, sizeof(text), "%s%s %.1f", report.parts.empty() ? "" : ", ",
++                   name.GetText(), (report.clock() - start) * 1000.0);
++          report.parts += text;
++        }
++      }
++    } part{report, aovBinding.aovName, debug ? now() : 0.0};
+     if (auto *const renderBuffer = static_cast<HdCyclesRenderBuffer *>(aovBinding.renderBuffer)) {
+       if (aovBinding == _renderParam->GetDisplayAovBinding() && renderBuffer->IsResourceUsed()) {
+         continue;  // Display AOV binding is already updated by Cycles display driver
+@@ -146,6 +146,46 @@
+         }
+         continue;
+       }
++      if (aovBinding.aovName == HdAovTokens->primId ||
++          aovBinding.aovName == HdAovTokens->instanceId)
++      {
++        const size_t count = size_t(tile.size.x) * tile.size.y;
++        if (objectIdsRead == 0) {
++          objectIds.resize(count);
++          objectIdsRead = tile.get_pass_pixels(HdAovTokens->primId.GetString(), 1, objectIds.data()) ?
++                              1 :
++                              -1;
++        }
++        if (objectIdsRead < 0) {
++          TF_RUNTIME_ERROR("Could not find pass for AOV '%s'", aovBinding.aovName.GetText());
++          continue;
++        }
++        const bool instance = aovBinding.aovName == HdAovTokens->instanceId;
++        if (format == HdFormatInt32 && tile.offset.x == 0 && tile.offset.y == 0 &&
++            tile.size.x == renderBuffer->GetWidth() && tile.size.y == renderBuffer->GetHeight())
++        {
++          int *const data = static_cast<int *>(renderBuffer->Map());
++          _renderParam->ResolvePassIds(objectIds.data(), count, data, instance);
++          renderBuffer->Unmap();
++        }
++        else {
++          std::vector<int> resolved(count);
++          _renderParam->ResolvePassIds(objectIds.data(), count, resolved.data(), instance);
++          // WritePixels takes ids plus one, like the pass
++          pixels.resize(count);
++          for (size_t i = 0; i < count; ++i) {
++            pixels[i] = float(resolved[i] + 1);
++          }
++          renderBuffer->Map();
++          renderBuffer->WritePixels(pixels.data(),
++                                    GfVec2i(tile.offset.x, tile.offset.y),
++                                    GfVec2i(tile.size.x, tile.size.y),
++                                    1,
++                                    true);
++          renderBuffer->Unmap();
++        }
++        continue;
++      }
+       // Avoid extra copy by mapping render buffer directly when dimensions/format match the tile
+       if (channels == bufferChannels && tile.offset.x == 0 && tile.offset.y == 0 && tile.size.x == renderBuffer->GetWidth() &&
+           tile.size.y == renderBuffer->GetHeight() &&
+@@ -153,17 +193,11 @@
+       {
+         float *const data = static_cast<float *>(renderBuffer->Map());
+         TF_VERIFY(tile.get_pass_pixels(aovBinding.aovName.GetString(), channels, data));
+-        if (aovBinding.aovName == HdAovTokens->depth && channels == 1) {
+-          DepthToNdc(data, size_t(tile.size.x) * tile.size.y);
+-        }
+         renderBuffer->Unmap();
+       }
+       else {
+         pixels.resize(channels * tile.size.x * tile.size.y);
+         if (tile.get_pass_pixels(aovBinding.aovName.GetString(), channels, pixels.data())) {
+-          if (aovBinding.aovName == HdAovTokens->depth && channels == 1) {
+-            DepthToNdc(pixels.data(), pixels.size());
+-          }
+           const bool isId = aovBinding.aovName == HdAovTokens->primId ||
+                             aovBinding.aovName == HdAovTokens->elementId ||
+                             aovBinding.aovName == HdAovTokens->instanceId;
+--- a/src/hydra/output_driver.h
++++ b/src/hydra/output_driver.h
+@@ -17,7 +17,6 @@
+  private:
+   void write_render_tile(const Tile &tile) override;
+   bool update_render_tile(const Tile &tile) override;
+-  void DepthToNdc(float *depth, size_t count) const;
+ 
+   HdCyclesSession *const _renderParam;
+ };
+--- a/src/hydra/render_buffer.cpp
++++ b/src/hydra/render_buffer.cpp
+@@ -4,6 +4,8 @@
+  * SPDX-License-Identifier: Apache-2.0 */
+ 
+ #include "hydra/render_buffer.h"
++
++#include <cmath>
+ #include "hydra/cryptomatte.h"
+ #include "hydra/session.h"
+ #include "util/half.h"
+@@ -200,7 +202,8 @@
+ struct IdConversion {
+   static int32_t convert(const float value)
+   {
+-    return static_cast<int32_t>(value) - 1;
++    // Ids are stored plus one; round, as a pass that sums samples is not always exact
++    return static_cast<int32_t>(std::lround(value)) - 1;
+   }
+ };
+ struct UInt8Conversion {
+--- a/src/hydra/render_pass.cpp
++++ b/src/hydra/render_pass.cpp
+@@ -237,6 +237,15 @@
+         (settingsVersion != _lastSettingsVersion && scene->integrator->use_denoise_is_modified()))
+     {
+       _renderParam->SyncAovBindings(aovBindings);
++      if (debug) {
++        std::string names;
++        for (const HdRenderPassAovBinding &b : aovBindings) {
++          names += " " + b.aovName.GetString() + "(" +
++                   (b.renderBuffer ? std::to_string(int(b.renderBuffer->GetFormat())) : "-") +
++                   ")";
++        }
++        fprintf(stderr, "hdCycles aovs:%s\n", names.c_str());
++      }
+ 
+       if (renderDelegate->IsDisplaySupported()) {
+         // Update display pass to the first requested color AOV
+@@ -279,9 +288,6 @@
+                                           scene->camera);
+     }
+ 
+-    _renderParam->SetDepthProjection(renderPassState->GetProjectionMatrix(),
+-                                     !_renderParam->framingSettings.batch);
+-
+     // There is no animated field of view, the motion pass would otherwise use the default values
+     scene->camera->set_fov_pre(scene->camera->get_fov());
+     scene->camera->set_fov_post(scene->camera->get_fov());
+--- a/src/hydra/session.cpp
++++ b/src/hydra/session.cpp
+@@ -16,6 +16,10 @@
+ #include "scene/shader_graph.h"
+ #include "scene/shader_nodes.h"
+ #include "session/session.h"
++#include "util/tbb.h"
++
++#include <cmath>
++#include <iterator>
+ 
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+@@ -26,7 +30,7 @@
+     {HdAovTokens->depth, PASS_DEPTH},
+     {HdAovTokens->normal, PASS_NORMAL},
+     {HdAovTokens->primId, PASS_OBJECT_ID},
+-    {HdAovTokens->instanceId, PASS_AOV_VALUE},
++    {HdAovTokens->instanceId, PASS_OBJECT_ID},
+     // Light passes. Direct and indirect passes do not include the matching color pass, so
+     // beauty = (direct + indirect) * color, summed over diffuse, glossy and transmission, plus
+     // volume, emission and background.
+@@ -290,6 +294,9 @@
+     if (type == PASS_CRYPTOMATTE) {
+       continue;  // Added below
+     }
++    if (type == PASS_OBJECT_ID) {
++      continue;  // primId and instanceId both come from one pass, added below
++    }
+ 
+     // Light groups have no denoised version
+     const PassMode mode = lightgroup.empty() ? PassMode::DENOISED : PassMode::NOISY;
+@@ -302,6 +309,18 @@
+     shadow_catcher |= (type == PASS_SHADOW_CATCHER);
+   }
+ 
++  for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
++    if (aovBinding.aovName == HdAovTokens->primId ||
++        aovBinding.aovName == HdAovTokens->instanceId)
++    {
++      Pass *pass = scene->create_node<Pass>();
++      pass->set_type(PASS_OBJECT_ID);
++      pass->set_mode(PassMode::NOISY);
++      pass->set_name(ustring(HdAovTokens->primId.GetString()));
++      break;
++    }
++  }
++
+   // The kernel writes objects, materials and assets in this order
+   int cryptomatte_passes = CRYPT_NONE;
+   for (const CryptomatteType crypto : {CRYPT_OBJECT, CRYPT_MATERIAL, CRYPT_ASSET}) {
+@@ -325,6 +344,78 @@
+   scene->film->set_use_approximate_shadow_catcher(!shadow_catcher);
+ }
+ 
++int HdCyclesSession::ReservePassIds(const int primId, const int count, const bool instanced)
++{
++  std::lock_guard<std::mutex> lock(_passIdMutex);
++  int first = 0;
++  auto it = _freePassIds.lower_bound(count);
++  if (it != _freePassIds.end()) {
++    first = it->second;
++    if (it->first > count) {
++      _freePassIds.emplace(it->first - count, first + count);
++    }
++    _freePassIds.erase(it);
++  }
++  else {
++    first = _nextPassId;
++    _nextPassId += count;
++    // The pass stores ids as floats, exact up to 2^24
++    if (_nextPassId > (1 << 24)) {
++      static bool warned = false;
++      if (!warned) {
++        warned = true;
++        TF_WARN("More than 16 million objects, primId and instanceId are not exact");
++      }
++    }
++  }
++  _passIdBlocks[first] = {count, primId, instanced};
++  return first;
++}
++
++void HdCyclesSession::ReleasePassIds(const int first)
++{
++  std::lock_guard<std::mutex> lock(_passIdMutex);
++  auto it = _passIdBlocks.find(first);
++  if (it == _passIdBlocks.end()) {
++    return;
++  }
++  _freePassIds.emplace(it->second.count, first);
++  _passIdBlocks.erase(it);
++}
++
++void HdCyclesSession::ResolvePassIds(const float *ids,
++                                     const size_t count,
++                                     int *out,
++                                     const bool instance) const
++{
++  std::lock_guard<std::mutex> lock(_passIdMutex);
++  const size_t chunk = 16384;
++  parallel_for(size_t(0), (count + chunk - 1) / chunk, [&](const size_t c) {
++    // Neighbouring pixels mostly see the same object
++    int lo = 1, hi = 0, prim = -1, first = 0;
++    bool instanced = false;
++    const size_t end = std::min(count, (c + 1) * chunk);
++    for (size_t i = c * chunk; i < end; ++i) {
++      const int id = int(std::lround(ids[i]));
++      if (id < lo || id > hi) {
++        auto it = _passIdBlocks.upper_bound(id);
++        if (id <= 0 || it == _passIdBlocks.begin() ||
++            id >= std::prev(it)->first + std::prev(it)->second.count)
++        {
++          out[i] = -1;
++          continue;
++        }
++        --it;
++        lo = first = it->first;
++        hi = it->first + it->second.count - 1;
++        prim = it->second.primId;
++        instanced = it->second.instanced;
++      }
++      out[i] = instance ? (instanced ? id - first : -1) : prim;
++    }
++  });
++}
++
+ void HdCyclesSession::UpdateCryptomatteManifests()
+ {
+   for (const HdRenderPassAovBinding &aovBinding : _aovBindings) {
+--- a/src/hydra/session.h
++++ b/src/hydra/session.h
+@@ -17,6 +17,7 @@
+ #include <pxr/imaging/hd/renderDelegate.h>
+ 
+ #include <atomic>
++#include <map>
+ #include <mutex>
+ 
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+@@ -148,15 +149,6 @@
+     PXR_NS::TfToken conformPolicy;
+   } framingSettings;
+ 
+-  /* Hydra's depth AOV is NDC depth in [0, 1] (1 for the background); the viewport uses it to pick
+-   * the pan, tumble and dolly pivot and to draw guides over the render. Cycles' depth pass is the
+-   * camera space distance, which husk writes as it is. */
+-  void SetDepthProjection(const PXR_NS::GfMatrix4d &projection, const bool toNdc)
+-  {
+-    std::lock_guard<std::mutex> lock(_depthMutex);
+-    _depthProjection = projection;
+-    _depthToNdc = toNdc;
+-  }
+   /* Viewport-only samples and denoising (cycles:viewport:*), see ApplyViewportOverrides. */
+   struct ViewportOverrides {
+     bool active = false;   /* houdini:viewport */
+@@ -171,19 +163,27 @@
+   /* Time of the last session reset (seconds, steady clock), for HDCYCLES_DEBUG_CAMERA timing. */
+   std::atomic<double> resetTime{0.0};
+ 
+-  bool GetDepthProjection(PXR_NS::GfMatrix4d *projection) const
+-  {
+-    std::lock_guard<std::mutex> lock(_depthMutex);
+-    *projection = _depthProjection;
+-    return _depthToNdc;
+-  }
++  /* Object pass ids. Every Cycles object gets its own, so that the object id pass, which only
++   * the first sample writes and is not blended at edges, gives both Hydra's primId and
++   * instanceId (the viewport uses them for selection highlighting and picking). */
++  int ReservePassIds(int primId, int count, bool instanced);
++  void ReleasePassIds(int first);
++  /* Object id pass values to primId or instanceId values (-1 where nothing was hit). */
++  void ResolvePassIds(const float *ids, size_t count, int *out, bool instance) const;
+ 
+  private:
++  struct PassIdBlock {
++    int count;
++    int primId;
++    bool instanced;
++  };
++  mutable std::mutex _passIdMutex;
++  std::map<int, PassIdBlock> _passIdBlocks;  /* by first id */
++  std::multimap<int, int> _freePassIds;      /* count to first id */
++  int _nextPassId = 1;
++
+   const bool _ownCyclesSession;
+   double _stageMetersPerUnit = 0.01;
+-  mutable std::mutex _depthMutex;
+-  PXR_NS::GfMatrix4d _depthProjection = PXR_NS::GfMatrix4d(1.0);
+-  bool _depthToNdc = false;
+   PXR_NS::TfToken _stageUpAxis = PXR_NS::TfToken("Y");
+   PXR_NS::HdRenderPassAovBindingVector _aovBindings;
+   PXR_NS::HdRenderPassAovBinding _displayAovBinding;

@@ -1,0 +1,232 @@
+#usda 1.0
+(
+    upAxis = "Y"
+)
+def Xform "World"
+{
+    def Camera "cam"
+    {
+        float focalLength = 35
+        float horizontalAperture = 36
+        float verticalAperture = 24
+        float2 clippingRange = (0.1, 1000)
+        double3 xformOp:translate = (0, 0, 9)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def DomeLight "env"
+    {
+        float inputs:intensity = 0.4
+    }
+    def SphereLight "key"
+    {
+        float inputs:intensity = 60
+        float inputs:radius = 0.5
+        double3 xformOp:translate = (3, 5, 6)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Mesh "udim" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [4, 4]
+        int[] faceVertexIndices = [0, 1, 2, 3, 4, 5, 6, 7]
+        point3f[] points = [(-3.8, 0.3999999999999999, 0), (-2.2, 0.3999999999999999, 0), (-2.2, 2.0, 0), (-3.8, 2.0, 0), (-3.8, 2.0, -0.5), (-2.2, 2.0, -0.5), (-2.2, 0.3999999999999999, -0.5), (-3.8, 0.3999999999999999, -0.5)]
+        texCoord2f[] primvars:st = [(0, 0), (2, 0), (2, 2), (0, 2), (0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        rel material:binding = </World/M_udim>
+    }
+    def Material "M_udim"
+    {
+        token outputs:mtlx:surface.connect = </World/M_udim/s.outputs:out>
+        def Shader "s"
+        {
+            uniform token info:id = "ND_standard_surface_surfaceshader"
+            color3f inputs:base_color.connect = </World/M_udim/tex.outputs:out>
+            token outputs:out
+        }
+        def Shader "tex"
+        {
+            uniform token info:id = "ND_image_color3"
+            asset inputs:file = @./tex/udim.<UDIM>.png@ (
+                colorSpace = "srgb_texture"
+            )
+            color3f outputs:out
+        }
+    }
+    def Mesh "pbr" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [4, 4]
+        int[] faceVertexIndices = [0, 1, 2, 3, 4, 5, 6, 7]
+        point3f[] points = [(-1.8, 0.3999999999999999, 0), (-0.19999999999999996, 0.3999999999999999, 0), (-0.19999999999999996, 2.0, 0), (-1.8, 2.0, 0), (-1.8, 2.0, -0.5), (-0.19999999999999996, 2.0, -0.5), (-0.19999999999999996, 0.3999999999999999, -0.5), (-1.8, 0.3999999999999999, -0.5)]
+        texCoord2f[] primvars:st = [(0, 0), (2, 0), (2, 2), (0, 2), (0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        rel material:binding = </World/M_pbr>
+    }
+    def Material "M_pbr"
+    {
+        token outputs:surface.connect = </World/M_pbr/s.outputs:out>
+        def Shader "s"
+        {
+            uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+            color3f inputs:base_color = (0.2, 0.4, 0.8)
+            float inputs:coat_weight = 1
+            float inputs:specular_roughness = 0.6
+            float inputs:fuzz_weight = 0.5
+            token outputs:out
+        }
+    }
+    def Mesh "gltf" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [4, 4]
+        int[] faceVertexIndices = [0, 1, 2, 3, 4, 5, 6, 7]
+        point3f[] points = [(0.19999999999999996, 0.3999999999999999, 0), (1.8, 0.3999999999999999, 0), (1.8, 2.0, 0), (0.19999999999999996, 2.0, 0), (0.19999999999999996, 2.0, -0.5), (1.8, 2.0, -0.5), (1.8, 0.3999999999999999, -0.5), (0.19999999999999996, 0.3999999999999999, -0.5)]
+        texCoord2f[] primvars:st = [(0, 0), (2, 0), (2, 2), (0, 2), (0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        rel material:binding = </World/M_gltf>
+    }
+    def Material "M_gltf"
+    {
+        token outputs:mtlx:surface.connect = </World/M_gltf/s.outputs:out>
+        def Shader "s"
+        {
+            uniform token info:id = "ND_gltf_pbr_surfaceshader"
+            color3f inputs:base_color = (0.9, 0.5, 0.1)
+            float inputs:metallic = 1
+            float inputs:roughness = 0.35
+            token outputs:out
+        }
+    }
+    def Mesh "unlit" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [4, 4]
+        int[] faceVertexIndices = [0, 1, 2, 3, 4, 5, 6, 7]
+        point3f[] points = [(2.2, 0.3999999999999999, 0), (3.8, 0.3999999999999999, 0), (3.8, 2.0, 0), (2.2, 2.0, 0), (2.2, 2.0, -0.5), (3.8, 2.0, -0.5), (3.8, 0.3999999999999999, -0.5), (2.2, 0.3999999999999999, -0.5)]
+        texCoord2f[] primvars:st = [(0, 0), (2, 0), (2, 2), (0, 2), (0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        rel material:binding = </World/M_unlit>
+    }
+    def Material "M_unlit"
+    {
+        token outputs:mtlx:surface.connect = </World/M_unlit/s.outputs:out>
+        def Shader "s"
+        {
+            uniform token info:id = "ND_surface_unlit"
+            color3f inputs:emission_color = (0.2, 0.5, 0.2)
+            token outputs:out
+        }
+    }
+    def Mesh "absorb" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [4, 4]
+        int[] faceVertexIndices = [0, 1, 2, 3, 4, 5, 6, 7]
+        point3f[] points = [(-3.8, -2.0, 0), (-2.2, -2.0, 0), (-2.2, -0.3999999999999999, 0), (-3.8, -0.3999999999999999, 0), (-3.8, -0.3999999999999999, -0.5), (-2.2, -0.3999999999999999, -0.5), (-2.2, -2.0, -0.5), (-3.8, -2.0, -0.5)]
+        texCoord2f[] primvars:st = [(0, 0), (2, 0), (2, 2), (0, 2), (0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        rel material:binding = </World/M_absorb>
+    }
+    def Material "M_absorb"
+    {
+        token outputs:kma:surface.connect = </World/M_absorb/s.outputs:out>
+        def Shader "s"
+        {
+            uniform token info:id = "ND_standard_surface_surfaceshader"
+            float inputs:transmission = 1
+            float inputs:specular_roughness = 0
+            color3f inputs:transmission_color = (0.9, 0.3, 0.2)
+            float inputs:transmission_depth = 1
+            token outputs:out
+        }
+    }
+    def Mesh "tint" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [4, 4]
+        int[] faceVertexIndices = [0, 1, 2, 3, 4, 5, 6, 7]
+        point3f[] points = [(-1.8, -2.0, 0), (-0.19999999999999996, -2.0, 0), (-0.19999999999999996, -0.3999999999999999, 0), (-1.8, -0.3999999999999999, 0), (-1.8, -0.3999999999999999, -0.5), (-0.19999999999999996, -0.3999999999999999, -0.5), (-0.19999999999999996, -2.0, -0.5), (-1.8, -2.0, -0.5)]
+        texCoord2f[] primvars:st = [(0, 0), (2, 0), (2, 2), (0, 2), (0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        rel material:binding = </World/M_tint>
+    }
+    def Material "M_tint"
+    {
+        token outputs:kma:surface.connect = </World/M_tint/s.outputs:out>
+        def Shader "s"
+        {
+            uniform token info:id = "ND_standard_surface_surfaceshader"
+            float inputs:transmission = 1
+            float inputs:specular_roughness = 0
+            color3f inputs:transmission_color = (0.9, 0.3, 0.2)
+            token outputs:out
+        }
+    }
+    def Mesh "ocio" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [4, 4]
+        int[] faceVertexIndices = [0, 1, 2, 3, 4, 5, 6, 7]
+        point3f[] points = [(0.19999999999999996, -2.0, 0), (1.8, -2.0, 0), (1.8, -0.3999999999999999, 0), (0.19999999999999996, -0.3999999999999999, 0), (0.19999999999999996, -0.3999999999999999, -0.5), (1.8, -0.3999999999999999, -0.5), (1.8, -2.0, -0.5), (0.19999999999999996, -2.0, -0.5)]
+        texCoord2f[] primvars:st = [(0, 0), (2, 0), (2, 2), (0, 2), (0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        rel material:binding = </World/M_ocio>
+    }
+    def Material "M_ocio"
+    {
+        token outputs:mtlx:surface.connect = </World/M_ocio/s.outputs:out>
+        def Shader "s"
+        {
+            uniform token info:id = "ND_standard_surface_surfaceshader"
+            color3f inputs:base_color.connect = </World/M_ocio/tex.outputs:out>
+            token outputs:out
+        }
+        def Shader "tex"
+        {
+            uniform token info:id = "ND_image_color3"
+            asset inputs:file = @./tex/udim.1012.png@
+            color3f outputs:out
+        }
+    }
+    def Mesh "ng" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        uniform token subdivisionScheme = "none"
+        int[] faceVertexCounts = [4, 4]
+        int[] faceVertexIndices = [0, 1, 2, 3, 4, 5, 6, 7]
+        point3f[] points = [(2.2, -2.0, 0), (3.8, -2.0, 0), (3.8, -0.3999999999999999, 0), (2.2, -0.3999999999999999, 0), (2.2, -0.3999999999999999, -0.5), (3.8, -0.3999999999999999, -0.5), (3.8, -2.0, -0.5), (2.2, -2.0, -0.5)]
+        texCoord2f[] primvars:st = [(0, 0), (2, 0), (2, 2), (0, 2), (0, 0), (1, 0), (1, 1), (0, 1)] (
+            interpolation = "vertex"
+        )
+        rel material:binding = </World/M_ng>
+    }
+    def Material "M_ng"
+    {
+        token outputs:mtlx:surface.connect = </World/M_ng/s.outputs:out>
+        def Shader "s"
+        {
+            uniform token info:id = "ND_standard_surface_surfaceshader"
+            color3f inputs:base_color.connect = </World/M_ng/graph.outputs:c>
+            token outputs:out
+        }
+        def NodeGraph "graph"
+        {
+            float inputs:amt = 0.25
+            color3f outputs:c.connect = </World/M_ng/graph/mix.outputs:out>
+            def Shader "mix"
+            {
+                uniform token info:id = "ND_mix_color3"
+                color3f inputs:fg = (1, 0, 0)
+                color3f inputs:bg = (0, 0, 1)
+                float inputs:mix.connect = </World/M_ng/graph.inputs:amt>
+                color3f outputs:out
+            }
+        }
+    }
+}

@@ -1,0 +1,149 @@
+Summary: Optional timing log for viewport debugging (HDCYCLES_DEBUG_CAMERA=1).
+hydra: viewport timing log and pixel size knobs
+
+With HDCYCLES_DEBUG_CAMERA=1 the render pass prints how often Hydra executes it per second, each
+session reset, and every display update with its copy time and, for the first one after a reset,
+the time since the reset. HDCYCLES_PIXEL_SIZE (for example 2 on a Retina display) renders the
+viewport at fewer pixels, and HDCYCLES_RESOLUTION_DIVIDER=0 turns off the low resolution start.
+
+diff --git a/src/hydra/output_driver.cpp b/src/hydra/output_driver.cpp
+--- a/src/hydra/output_driver.cpp
++++ b/src/hydra/output_driver.cpp
+@@ -9,6 +9,9 @@
+ #include "hydra/session.h"
+ 
+ #include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
+ 
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+@@ -52,6 +55,37 @@ void HdCyclesOutputDriver::DepthToNdc(float *depth, const size_t count) const
+ 
+ bool HdCyclesOutputDriver::update_render_tile(const Tile &tile)
+ {
++  static const bool debug = getenv("HDCYCLES_DEBUG_CAMERA") != nullptr;
++  const auto now = []() {
++    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
++        .count();
++  };
++  const double start = debug ? now() : 0.0;
++  struct Report {
++    double start;
++    const Tile &tile;
++    HdCyclesSession *param;
++    double (*clock)();
++    ~Report()
++    {
++      if (start == 0.0) {
++        return;
++      }
++      const double end = clock();
++      const double reset = param->resetTime.exchange(0.0);
++      fprintf(stderr,
++              "hdCycles update: %.3f %dx%d copy %.1f ms%s",
++              end,
++              tile.size.x,
++              tile.size.y,
++              (end - start) * 1000.0,
++              reset > 0.0 ? "" : "\n");
++      if (reset > 0.0) {
++        fprintf(stderr, ", first image %.1f ms after reset\n", (end - reset) * 1000.0);
++      }
++    }
++  } report{start, tile, _renderParam, +now};
++
+   std::vector<float> pixels;
+ 
+   for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindings()) {
+diff --git a/src/hydra/session.h b/src/hydra/session.h
+--- a/src/hydra/session.h
++++ b/src/hydra/session.h
+@@ -16,6 +16,7 @@
+ #include <pxr/base/gf/vec4f.h>
+ #include <pxr/imaging/hd/renderDelegate.h>
+ 
++#include <atomic>
+ #include <mutex>
+ 
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+@@ -156,6 +157,9 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
+     _depthProjection = projection;
+     _depthToNdc = toNdc;
+   }
++  /* Time of the last session reset (seconds, steady clock), for HDCYCLES_DEBUG_CAMERA timing. */
++  std::atomic<double> resetTime{0.0};
++
+   bool GetDepthProjection(PXR_NS::GfMatrix4d *projection) const
+   {
+     std::lock_guard<std::mutex> lock(_depthMutex);
+diff --git a/src/hydra/render_pass.cpp b/src/hydra/render_pass.cpp
+--- a/src/hydra/render_pass.cpp
++++ b/src/hydra/render_pass.cpp
+@@ -24,6 +24,7 @@
+ #include <pxr/imaging/hd/renderPassState.h>
+ #include <pxr/imaging/hd/rprim.h>
+ 
++#include <chrono>
+ #include <cmath>
+ 
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+@@ -181,6 +182,27 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
+   Scene *const scene = _renderParam->session->scene.get();
+   Session *const session = _renderParam->session;
+ 
++  static const bool debug = getenv("HDCYCLES_DEBUG_CAMERA") != nullptr;
++  if (debug) {
++    static int calls = 0, locked = 0;
++    static double last = 0.0;
++    const double now = std::chrono::duration<double>(
++                           std::chrono::steady_clock::now().time_since_epoch())
++                           .count();
++    ++calls;
++    if (now - last >= 1.0) {
++      fprintf(stderr, "hdCycles execute: %.3f %d calls, %d skipped (scene locked)\n", now, calls, locked);
++      calls = locked = 0;
++      last = now;
++    }
++    if (!scene->mutex.try_lock()) {
++      ++locked;
++    }
++    else {
++      scene->mutex.unlock();
++    }
++  }
++
+   if (session->progress.get_cancel()) {
+     return;  // Something went wrong and cannot continue without recreating the session
+   }
+@@ -289,6 +311,13 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
+       buffer_params.height = buffer_params.window_height;
+ 
+       session->reset(session->params, buffer_params);
++      const double resetTime = std::chrono::duration<double>(
++                                   std::chrono::steady_clock::now().time_since_epoch())
++                                   .count();
++      _renderParam->resetTime = resetTime;
++      if (getenv("HDCYCLES_DEBUG_CAMERA")) {
++        fprintf(stderr, "hdCycles reset: %.3f %dx%d\n", resetTime, buffer_params.width, buffer_params.height);
++      }
+     }
+ 
+     scene->mutex.unlock();
+diff --git a/src/hydra/render_delegate.cpp b/src/hydra/render_delegate.cpp
+--- a/src/hydra/render_delegate.cpp
++++ b/src/hydra/render_delegate.cpp
+@@ -114,6 +114,12 @@ SessionParams GetSessionParams(const HdRenderSettingsMap &settings)
+   // panning show a coarse image at once instead of waiting for a full resolution sample. Batch
+   // renders only keep the final full resolution result.
+   params.use_resolution_divider = true;
++  if (const char *e = getenv("HDCYCLES_RESOLUTION_DIVIDER")) {
++    params.use_resolution_divider = atoi(e) != 0;
++  }
++  if (const char *e = getenv("HDCYCLES_PIXEL_SIZE")) {
++    params.pixel_size = std::max(1, atoi(e));
++  }
+ 
+   HdRenderSettingsMap::const_iterator it;
+ 

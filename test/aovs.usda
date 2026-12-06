@@ -1,0 +1,133 @@
+#usda 1.0
+(
+    upAxis = "Y"
+    metersPerUnit = 1
+    defaultPrim = "World"
+    startTimeCode = 1
+    endTimeCode = 2
+)
+def Xform "World"
+{
+    def Camera "cam"
+    {
+        float focalLength = 35
+        float horizontalAperture = 36
+        float verticalAperture = 24
+        float2 clippingRange = (0.1, 1000)
+        double shutter:open = -0.5
+        double shutter:close = 0.5
+        double3 xformOp:translate = (0, 1.2, 6)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Mesh "floor" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        uniform token subdivisionScheme = "none"
+        point3f[] points = [(-4,0,3),(4,0,3),(4,0,-3),(-4,0,-3)]
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0,1,2,3]
+        texCoord2f[] primvars:st = [(0,0),(1,0),(1,1),(0,1)] (interpolation = "vertex")
+        rel material:binding = </World/grey>
+    }
+    def Mesh "lamp" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        uniform token subdivisionScheme = "none"
+        point3f[] points = [(-2.4,1.2,-1),(-1.6,1.2,-1),(-1.6,2,-1),(-2.4,2,-1)]
+        int[] faceVertexCounts = [4]
+        int[] faceVertexIndices = [0,1,2,3]
+        rel material:binding = </World/glow>
+    }
+    def Sphere "diffuse" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        double radius = 0.6
+        rel material:binding = </World/red>
+        double3 xformOp:translate.timeSamples = { 1: (-1.5, 0.6, 0), 2: (-1.2, 0.6, 0) }
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Sphere "metal" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        double radius = 0.6
+        rel material:binding = </World/metal_m>
+        double3 xformOp:translate = (0, 0.6, 0)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def Sphere "glass" (prepend apiSchemas = ["MaterialBindingAPI"])
+    {
+        double radius = 0.6
+        rel material:binding = </World/glass_m>
+        double3 xformOp:translate = (1.5, 0.6, 0.2)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def SphereLight "key"
+    {
+        float inputs:intensity = 60
+        float inputs:radius = 0.2
+        string inputs:cycles:lightgroup = "key"
+        double3 xformOp:translate = (2, 3.5, 2)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def DomeLight "env"
+    {
+        color3f inputs:color = (0.4, 0.6, 1)
+        float inputs:intensity = 0.4
+        string inputs:cycles:lightgroup = "env"
+    }
+    def Material "grey"
+    {
+        token outputs:surface.connect = </World/grey/p.outputs:surface>
+        def Shader "p"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.6, 0.6, 0.6)
+            float inputs:roughness = 0.5
+            token outputs:surface
+        }
+    }
+    def Material "red"
+    {
+        token outputs:surface.connect = </World/red/p.outputs:surface>
+        def Shader "p"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.8, 0.1, 0.1)
+            float inputs:roughness = 0.6
+            token outputs:surface
+        }
+    }
+    def Material "metal_m"
+    {
+        token outputs:surface.connect = </World/metal_m/p.outputs:surface>
+        def Shader "p"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.9, 0.7, 0.4)
+            float inputs:metallic = 1
+            float inputs:roughness = 0.2
+            token outputs:surface
+        }
+    }
+    def Material "glass_m"
+    {
+        token outputs:cycles:surface.connect = </World/glass_m/p.outputs:BSDF>
+        def Shader "p"
+        {
+            uniform token info:id = "cycles_principled_bsdf"
+            color3f inputs:base_color = (1, 1, 1)
+            float inputs:transmission_weight = 1
+            float inputs:roughness = 0.05
+            float inputs:ior = 1.45
+            token outputs:BSDF
+        }
+    }
+    def Material "glow"
+    {
+        token outputs:cycles:surface.connect = </World/glow/p.outputs:BSDF>
+        def Shader "p"
+        {
+            uniform token info:id = "cycles_principled_bsdf"
+            color3f inputs:base_color = (0, 0, 0)
+            color3f inputs:emission_color = (4, 3, 1)
+            float inputs:emission_strength = 1
+            token outputs:BSDF
+        }
+    }
+}

@@ -1,0 +1,876 @@
+Summary: Adds motion blur, deformation blur and motion vectors.
+Motion blur and motion vectors for geometry.
+Object and instancer transforms, points and velocities (with accelerations) of meshes, curves and
+points are sampled over the camera shutter, or over the previous to the next frame for the motion
+pass. Adds cycles:motion_steps and cycles:deformation_blur.
+
+diff --git a/src/hydra/camera.cpp b/src/hydra/camera.cpp
+index 81fa2ebc3..47016d370 100644
+--- a/src/hydra/camera.cpp
++++ b/src/hydra/camera.cpp
+@@ -64,32 +64,18 @@ void HdCyclesCamera::Sync(HdSceneDelegate *sceneDelegate,
+ 
+   /* Read the shutter window from the camera prim so animated transforms can
+    * be sampled across it for motion blur. */
+-  float shutterOpen = 0.0f;
+-  float shutterClose = 0.0f;
+   if (auto ds = cameraSchema.GetShutterOpen()) {
+-    shutterOpen = float(ds->GetTypedValue(0.0f));
++    _shutterOpen = ds->GetTypedValue(0.0f);
+   }
+   if (auto ds = cameraSchema.GetShutterClose()) {
+-    shutterClose = float(ds->GetTypedValue(0.0f));
++    _shutterClose = ds->GetTypedValue(0.0f);
+   }
+ 
+   if (*dirtyBits & DirtyBits::DirtyTransform) {
+-    HdXformSchema xformSchema = HdXformSchema::GetFromParent(primDs);
+-    if (auto matrixDs = xformSchema.GetMatrix()) {
+-      SampleTyped<GfMatrix4d, 2>(matrixDs, shutterOpen, shutterClose, &_transformSamples);
+-      bool transform_found = false;
+-      for (size_t i = 0; i < _transformSamples.count; ++i) {
+-        if (_transformSamples.times[i] == 0.0f) {
+-          _transform = _transformSamples.values[i];
+-          _data.SetTransform(_transform);
+-          transform_found = true;
+-          break;
+-        }
+-      }
+-      if (!transform_found && _transformSamples.count) {
+-        _transform = _transformSamples.values[0];
+-        _data.SetTransform(_transform);
+-      }
++    _transformDs = HdXformSchema::GetFromParent(primDs).GetMatrix();
++    if (_transformDs) {
++      _transform = _transformDs->GetTypedValue(0.0f);
++      _data.SetTransform(_transform);
+     }
+   }
+ 
+@@ -176,9 +162,13 @@ void HdCyclesCamera::ApplyCameraSettings(HdRenderParam *renderParam, Camera *cam
+ {
+   ApplyCameraSettings(renderParam, _data, _windowPolicy, cam);
+ 
+-  array<Transform> motion(_transformSamples.count);
+-  for (size_t i = 0; i < _transformSamples.count; ++i) {
+-    motion[i] = convert_camera_transform(_transformSamples.values[i]);
++  const HdCyclesMotion &window = static_cast<const HdCyclesSession *>(renderParam)->motion;
++  array<Transform> motion;
++  if (window.steps && _transformDs) {
++    motion.resize(window.steps);
++    for (int i = 0; i < window.steps; ++i) {
++      motion[i] = convert_camera_transform(_transformDs->GetTypedValue(window.Time(i)));
++    }
+   }
+   cam->set_motion(motion);
+ }
+diff --git a/src/hydra/camera.h b/src/hydra/camera.h
+index f46fdbd1b..4f44fc400 100644
+--- a/src/hydra/camera.h
++++ b/src/hydra/camera.h
+@@ -9,7 +9,7 @@
+ 
+ #include <pxr/base/gf/camera.h>
+ #include <pxr/imaging/hd/camera.h>
+-#include <pxr/imaging/hd/timeSampleArray.h>
++#include <pxr/imaging/hd/dataSource.h>
+ 
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+@@ -40,7 +40,7 @@ class HdCyclesCamera final : public PXR_NS::HdCamera {
+ 
+  private:
+   PXR_NS::GfCamera _data;
+-  PXR_NS::HdTimeSampleArray<PXR_NS::GfMatrix4d, 2> _transformSamples;
++  PXR_NS::HdTypedSampledDataSource<PXR_NS::GfMatrix4d>::Handle _transformDs;
+ };
+ 
+ HDCYCLES_NAMESPACE_CLOSE_SCOPE
+diff --git a/src/hydra/curves.cpp b/src/hydra/curves.cpp
+index 335ea5d57..5f507d106 100644
+--- a/src/hydra/curves.cpp
++++ b/src/hydra/curves.cpp
+@@ -75,9 +75,12 @@ void HdCyclesCurves::PopulatePoints(HdSceneDelegate *sceneDelegate)
+ 
+   static_assert(sizeof(GfVec3f) == sizeof(packed_float3));
+ 
+-  std::copy_n(reinterpret_cast<const packed_float3 *>(points.data()),
+-              std::min(points.size(), _geom->num_keys()),
+-              _geom->get_position_for_write());
++  PopulatePositions(primvars,
++                    sceneDelegate->GetRenderIndex().GetRenderDelegate()->GetRenderParam(),
++                    _geom,
++                    _geom->attributes.find(ATTR_STD_POSITION),
++                    _geom->num_keys());
++  _geom->tag_position_modified();
+ }
+ 
+ void HdCyclesCurves::PopulateWidths(HdSceneDelegate *sceneDelegate)
+diff --git a/src/hydra/geometry.h b/src/hydra/geometry.h
+index 3f9b76625..22d32355c 100644
+--- a/src/hydra/geometry.h
++++ b/src/hydra/geometry.h
+@@ -44,7 +44,6 @@ template<typename Base, typename CyclesBase> class HdCyclesGeometry : public Bas
+ 
+   void InitializeInstance(const int index);
+ 
+-  PXR_NS::GfMatrix4d _geomTransform;
+   PXR_NS::GfVec3f _displayColor = PXR_NS::GfVec3f(0.8f);
+ };
+ 
+diff --git a/src/hydra/geometry.inl b/src/hydra/geometry.inl
+index caaa2dbaa..8a2dca0aa 100644
+--- a/src/hydra/geometry.inl
++++ b/src/hydra/geometry.inl
+@@ -25,7 +25,7 @@ extern Transform convert_transform(const GfMatrix4d &matrix);
+ 
+ template<typename Base, typename CyclesBase>
+ HdCyclesGeometry<Base, CyclesBase>::HdCyclesGeometry(const SdfPath &rprimId)
+-    : Base(rprimId), _geomTransform(1.0)
++    : Base(rprimId)
+ {
+ }
+ 
+@@ -111,22 +111,22 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
+     }
+   }
+ 
+-  if (HdChangeTracker::IsTransformDirty(*dirtyBits, id)) {
+-    _geomTransform = GfMatrix4d(1.0);
+-    if (auto matrixDs = HdXformSchema::GetFromParent(primDs).GetMatrix()) {
+-      _geomTransform = matrixDs->GetTypedValue(0.0f);
+-    }
+-  }
+-
+   if (HdChangeTracker::IsTransformDirty(*dirtyBits, id) ||
+       HdChangeTracker::IsInstancerDirty(*dirtyBits, id))
+   {
++    const HdCyclesMotion &motion = static_cast<HdCyclesSession *>(renderParam)->motion;
++    const double fps = static_cast<HdCyclesSession *>(renderParam)->fps;
++    const auto matrixDs = HdXformSchema::GetFromParent(primDs).GetMatrix();
++    const auto geomTransform = [&](const float time) {
++      return matrixDs ? matrixDs->GetTypedValue(time) : GfMatrix4d(1.0);
++    };
++
+     auto *const instancer = static_cast<HdCyclesInstancer *>(
+         sceneDelegate->GetRenderIndex().GetInstancer(Base::GetInstancerId()));
+ 
+     VtMatrix4dArray transforms;
+     if (instancer) {
+-      transforms = instancer->ComputeInstanceTransforms(id);
++      transforms = instancer->ComputeInstanceTransforms(id, motion.CenterTime(), fps);
+     }
+     else {
+       // Default to a single instance with an identity transform
+@@ -146,10 +146,38 @@ void HdCyclesGeometry<Base, CyclesBase>::Sync(HdSceneDelegate *sceneDelegate,
+       InitializeInstance(static_cast<int>(i));
+     }
+ 
++    // Sample transforms over time. Instances that appear or disappear have no motion.
++    std::vector<GfMatrix4d> geomSteps;
++    std::vector<VtMatrix4dArray> instanceSteps;
++    for (int step = 0; step < motion.steps; ++step) {
++      geomSteps.push_back(geomTransform(motion.Time(step)));
++      instanceSteps.push_back(
++          instancer ? instancer->ComputeInstanceTransforms(id, motion.Time(step), fps) :
++                      transforms);
++    }
++    const GfMatrix4d centerTransform = geomTransform(motion.CenterTime());
++
+     // Update transforms and instance IDs of all instances
+     for (size_t i = 0; i < transforms.size(); ++i) {
+       Object *const instance = _instances[i];
+-      instance->set_tfm(convert_transform(_geomTransform * transforms[i]));
++      const Transform tfm = convert_transform(centerTransform * transforms[i]);
++      instance->set_tfm(tfm);
++
++      array<Transform> instanceMotion;
++      bool hasMotion = false;
++      for (int step = 0; step < motion.steps; ++step) {
++        const VtMatrix4dArray &stepTransforms = instanceSteps[step];
++        if (stepTransforms.size() != transforms.size()) {
++          hasMotion = false;
++          break;
++        }
++        instanceMotion.push_back_slow(convert_transform(geomSteps[step] * stepTransforms[i]));
++        hasMotion |= (instanceMotion[step] != tfm);
++      }
++      if (!hasMotion) {
++        instanceMotion.clear();
++      }
++      instance->set_motion(instanceMotion);
+ 
+       // The first object attribute is the instanceId, see InitializeInstance()
+       instance->attributes.front() = ParamValue(HdAovTokens->instanceId.GetString(),
+diff --git a/src/hydra/instancer.cpp b/src/hydra/instancer.cpp
+index b9a1050bd..79d991abb 100644
+--- a/src/hydra/instancer.cpp
++++ b/src/hydra/instancer.cpp
+@@ -31,67 +31,93 @@ void HdCyclesInstancer::Sync(HdSceneDelegate *sceneDelegate,
+ {
+   _UpdateInstancer(sceneDelegate, dirtyBits);
+ 
+-  if (HdChangeTracker::IsAnyPrimvarDirty(*dirtyBits, GetId())) {
+-    SyncPrimvars();
+-  }
++  sceneDelegate->GetRenderIndex().GetChangeTracker().MarkInstancerClean(GetId());
+ }
+ 
+-void HdCyclesInstancer::SyncPrimvars()
++HdCyclesInstancer::Primvars HdCyclesInstancer::ReadPrimvars(const float time,
++                                                            const double fps) const
+ {
+-  HdSceneDelegate *const sceneDelegate = GetDelegate();
+-  const SdfPath &id = GetId();
+-  const HdSceneIndexPrim prim = GetPrim(sceneDelegate, id);
++  Primvars result;
++  HdSceneDelegate *const sceneDelegate = const_cast<HdCyclesInstancer *>(this)->GetDelegate();
++  const HdSceneIndexPrim prim = GetPrim(sceneDelegate, GetId());
+   HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
+ 
+-  auto read_array_primvar = [&](const TfToken &name, auto &out) {
++  const auto read = [&](const TfToken &name, const float t, auto &out) {
+     using T = std::remove_reference_t<decltype(out)>;
+     if (HdPrimvarSchema pv = primvars.GetPrimvar(name)) {
+       if (auto valueDs = pv.GetPrimvarValue()) {
+-        const VtValue v = valueDs->GetValue(0.0f);
++        const VtValue v = valueDs->GetValue(t);
+         if (v.IsHolding<T>()) {
+           out = v.UncheckedGet<T>();
+         }
+       }
+     }
+   };
++  const auto read_array_primvar = [&](const TfToken &name, auto &out) { read(name, time, out); };
+ 
+-  read_array_primvar(HdInstancerTokens->instanceTranslations, _translate);
+-  read_array_primvar(HdInstancerTokens->instanceScales, _scale);
+-  read_array_primvar(HdInstancerTokens->instanceTransforms, _instanceTransform);
++  read_array_primvar(HdInstancerTokens->instanceTranslations, result.translate);
++  read_array_primvar(HdInstancerTokens->instanceScales, result.scale);
++  read_array_primvar(HdInstancerTokens->instanceTransforms, result.instanceTransform);
+ 
+   /* Accept different array types for quaternions. */
+   if (HdPrimvarSchema pv = primvars.GetPrimvar(HdInstancerTokens->instanceRotations)) {
+     if (auto valueDs = pv.GetPrimvarValue()) {
+-      const VtValue v = valueDs->GetValue(0.0f);
++      const VtValue v = valueDs->GetValue(time);
+       if (v.IsHolding<VtVec4fArray>()) {
+-        _rotate = v.UncheckedGet<VtVec4fArray>();
++        result.rotate = v.UncheckedGet<VtVec4fArray>();
+       }
+       else if (v.IsHolding<VtQuatfArray>()) {
+         const VtQuatfArray &src = v.UncheckedGet<VtQuatfArray>();
+-        _rotate.clear();
+-        _rotate.reserve(src.size());
++        result.rotate.clear();
++        result.rotate.reserve(src.size());
+         for (const GfQuatf &q : src) {
+           const GfVec3f &im = q.GetImaginary();
+-          _rotate.push_back(GfVec4f(q.GetReal(), im[0], im[1], im[2]));
++          result.rotate.push_back(GfVec4f(q.GetReal(), im[0], im[1], im[2]));
+         }
+       }
+       else if (v.IsHolding<VtQuathArray>()) {
+         const VtQuathArray &src = v.UncheckedGet<VtQuathArray>();
+-        _rotate.clear();
+-        _rotate.reserve(src.size());
++        result.rotate.clear();
++        result.rotate.reserve(src.size());
+         for (const GfQuath &q : src) {
+           const GfVec3h &im = q.GetImaginary();
+-          _rotate.push_back(GfVec4f(q.GetReal(), im[0], im[1], im[2]));
++          result.rotate.push_back(GfVec4f(q.GetReal(), im[0], im[1], im[2]));
+         }
+       }
+     }
+   }
+ 
+-  sceneDelegate->GetRenderIndex().GetChangeTracker().MarkInstancerClean(id);
++  /* Velocities take precedence over interpolating samples, for which the number and order of
++   * instances can change. */
++  if (time != 0.0f) {
++    VtVec3fArray velocities;
++    read(TfToken("velocities"), 0.0f, velocities);
++    if (!velocities.empty()) {
++      VtVec3fArray translate;
++      read(HdInstancerTokens->instanceTranslations, 0.0f, translate);
++      if (translate.size() == velocities.size()) {
++        VtVec3fArray accelerations;
++        read(TfToken("accelerations"), 0.0f, accelerations);
++        const float seconds = float(time / fps);
++        for (size_t i = 0; i < translate.size(); ++i) {
++          translate[i] += velocities[i] * seconds;
++          if (accelerations.size() == translate.size()) {
++            translate[i] += accelerations[i] * (0.5f * seconds * seconds);
++          }
++        }
++        result.translate = translate;
++      }
++    }
++  }
++
++  return result;
+ }
+ 
+-VtMatrix4dArray HdCyclesInstancer::ComputeInstanceTransforms(const SdfPath &prototypeId)
++VtMatrix4dArray HdCyclesInstancer::ComputeInstanceTransforms(const SdfPath &prototypeId,
++                                                             const float time,
++                                                             const double fps)
+ {
++  const Primvars result = ReadPrimvars(time, fps);
+   HdSceneDelegate *const sceneDelegate = GetDelegate();
+   const SdfPath &id = GetId();
+   const HdSceneIndexPrim prim = GetPrim(sceneDelegate, id);
+@@ -103,7 +129,7 @@ VtMatrix4dArray HdCyclesInstancer::ComputeInstanceTransforms(const SdfPath &prot
+ 
+   GfMatrix4d instanceTransform(1.0);
+   if (auto matrixDs = HdXformSchema::GetFromParent(prim.dataSource).GetMatrix()) {
+-    instanceTransform = matrixDs->GetTypedValue(0.0f);
++    instanceTransform = matrixDs->GetTypedValue(time);
+   }
+ 
+   VtMatrix4dArray transforms;
+@@ -113,27 +139,27 @@ VtMatrix4dArray HdCyclesInstancer::ComputeInstanceTransforms(const SdfPath &prot
+     /* Gf uses row vectors: apply per-instance transforms before the instancer. */
+     GfMatrix4d transform = instanceTransform;
+ 
+-    if (index < _translate.size()) {
++    if (index < result.translate.size()) {
+       GfMatrix4d translateMat(1);
+-      translateMat.SetTranslate(_translate[index]);
++      translateMat.SetTranslate(result.translate[index]);
+       transform = translateMat * transform;
+     }
+ 
+-    if (index < _rotate.size()) {
++    if (index < result.rotate.size()) {
+       GfMatrix4d rotateMat(1);
+-      const GfVec4f &quat = _rotate[index];
++      const GfVec4f &quat = result.rotate[index];
+       rotateMat.SetRotate(GfQuatd(quat[0], quat[1], quat[2], quat[3]));
+       transform = rotateMat * transform;
+     }
+ 
+-    if (index < _scale.size()) {
++    if (index < result.scale.size()) {
+       GfMatrix4d scaleMat(1);
+-      scaleMat.SetScale(_scale[index]);
++      scaleMat.SetScale(result.scale[index]);
+       transform = scaleMat * transform;
+     }
+ 
+-    if (index < _instanceTransform.size()) {
+-      transform = _instanceTransform[index] * transform;
++    if (index < result.instanceTransform.size()) {
++      transform = result.instanceTransform[index] * transform;
+     }
+ 
+     transforms.push_back(transform);
+@@ -158,7 +184,7 @@ VtMatrix4dArray HdCyclesInstancer::ComputeInstanceTransforms(const SdfPath &prot
+     auto *const parentInstancer = static_cast<HdCyclesInstancer *>(
+         sceneDelegate->GetRenderIndex().GetInstancer(parentId));
+     if (parentInstancer) {
+-      for (const GfMatrix4d &parentTransform : parentInstancer->ComputeInstanceTransforms(id)) {
++      for (const GfMatrix4d &parentTransform : parentInstancer->ComputeInstanceTransforms(id, time, fps)) {
+         for (const GfMatrix4d &localTransform : transforms) {
+           resultTransforms.push_back(localTransform * parentTransform);
+         }
+diff --git a/src/hydra/instancer.h b/src/hydra/instancer.h
+index 844ca77f1..bc4a48413 100644
+--- a/src/hydra/instancer.h
++++ b/src/hydra/instancer.h
+@@ -24,15 +24,20 @@ class HdCyclesInstancer final : public PXR_NS::HdInstancer {
+             PXR_NS::HdRenderParam *renderParam,
+             PXR_NS::HdDirtyBits *dirtyBits) override;
+ 
+-  PXR_NS::VtMatrix4dArray ComputeInstanceTransforms(const PXR_NS::SdfPath &prototypeId);
++  PXR_NS::VtMatrix4dArray ComputeInstanceTransforms(const PXR_NS::SdfPath &prototypeId,
++                                                    float time,
++                                                    double fps);
+ 
+  private:
+-  void SyncPrimvars();
++  struct Primvars {
++    PXR_NS::VtVec3fArray translate;
++    PXR_NS::VtVec4fArray rotate;
++    PXR_NS::VtVec3fArray scale;
++    PXR_NS::VtMatrix4dArray instanceTransform;
++  };
++
++  Primvars ReadPrimvars(float time, double fps) const;
+ 
+-  PXR_NS::VtVec3fArray _translate;
+-  PXR_NS::VtVec4fArray _rotate;
+-  PXR_NS::VtVec3fArray _scale;
+-  PXR_NS::VtMatrix4dArray _instanceTransform;
+ };
+ 
+ HDCYCLES_NAMESPACE_CLOSE_SCOPE
+diff --git a/src/hydra/mesh.cpp b/src/hydra/mesh.cpp
+index 88760f7f3..c48b33ffb 100644
+--- a/src/hydra/mesh.cpp
++++ b/src/hydra/mesh.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include "hydra/mesh.h"
+ #include "hydra/geometry.inl"
++#include "hydra/session.h"
+ #include "hydra/util.h"
+ #include "scene/mesh.h"
+ 
+@@ -251,10 +252,12 @@ void HdCyclesMesh::PopulatePoints(HdSceneDelegate *sceneDelegate)
+   const bool subdivision = _geom->get_subdivision_type() != Mesh::SUBDIVISION_NONE;
+   AttributeSet &attributes = (subdivision) ? _geom->subd_attributes : _geom->attributes;
+   Attribute *attr_P = attributes.add(ATTR_STD_POSITION);
+-  packed_float3 *verts = attr_P->data_for_write<packed_float3>();
+ 
+-  std::copy_n(
+-      reinterpret_cast<const packed_float3 *>(points.data()), _topology.GetNumPoints(), verts);
++  PopulatePositions(primvars,
++                    sceneDelegate->GetRenderIndex().GetRenderDelegate()->GetRenderParam(),
++                    _geom,
++                    attr_P,
++                    _topology.GetNumPoints());
+   _geom->tag_position_modified();
+ }
+ 
+@@ -306,6 +309,27 @@ void HdCyclesMesh::PopulateNormals(HdSceneDelegate *sceneDelegate)
+     for (size_t i = 0; i < _geom->num_verts(); ++i) {
+       N[i] = packed_normal(make_float3(normals[i][0], normals[i][1], normals[i][2]));
+     }
++
++    /* Keep normals consistent with the points of each motion step. */
++    const HdCyclesMotion &motion =
++        static_cast<HdCyclesSession *>(
++            sceneDelegate->GetRenderIndex().GetRenderDelegate()->GetRenderParam())
++            ->motion;
++    if (motion.steps && _geom->get_motion_steps() == motion.steps) {
++      Attribute *const attr_N = _geom->attributes.find(ATTR_STD_VERTEX_NORMAL);
++      attr_N->add_motion(_geom);
++      const auto normalsDs = primvars.GetPrimvar(HdTokens->normals).GetPrimvarValue();
++      for (int step = 0; step < motion.steps; ++step) {
++        const VtValue sample = normalsDs->GetValue(motion.Time(step));
++        const VtVec3fArray stepNormals = sample.GetWithDefault<VtVec3fArray>();
++        const VtVec3fArray &src = (stepNormals.size() == normals.size()) ? stepNormals : normals;
++        const int attrStep = attr_N->time_step_to_attr_step(step, motion.steps);
++        packed_normal *const stepN = attr_N->data_for_write<packed_normal>(attrStep);
++        for (size_t i = 0; i < _geom->num_verts(); ++i) {
++          stepN[i] = packed_normal(make_float3(src[i][0], src[i][1], src[i][2]));
++        }
++      }
++    }
+   }
+   else if (interpolation == HdInterpolationFaceVarying) {
+     TF_VERIFY(normals.size() == static_cast<size_t>(_topology.GetNumFaceVaryings()));
+diff --git a/src/hydra/pointcloud.cpp b/src/hydra/pointcloud.cpp
+index 3de8958c1..b20db2e04 100644
+--- a/src/hydra/pointcloud.cpp
++++ b/src/hydra/pointcloud.cpp
+@@ -72,9 +72,12 @@ void HdCyclesPoints::PopulatePoints(HdSceneDelegate *sceneDelegate)
+ 
+   _geom->resize(int(points.size()));
+ 
+-  std::copy_n(reinterpret_cast<const packed_float3 *>(points.data()),
+-              points.size(),
+-              _geom->get_position_for_write());
++  PopulatePositions(primvars,
++                    sceneDelegate->GetRenderIndex().GetRenderDelegate()->GetRenderParam(),
++                    _geom,
++                    _geom->attributes.find(ATTR_STD_POSITION),
++                    points.size());
++  _geom->tag_position_modified();
+ }
+ 
+ void HdCyclesPoints::PopulateWidths(HdSceneDelegate *sceneDelegate)
+diff --git a/src/hydra/render_delegate.cpp b/src/hydra/render_delegate.cpp
+index ba9a59c96..96a2185ac 100644
+--- a/src/hydra/render_delegate.cpp
++++ b/src/hydra/render_delegate.cpp
+@@ -432,6 +432,16 @@ HdRenderSettingDescriptorList HdCyclesDelegate::GetRenderSettingDescriptors() co
+       VtValue(0),
+   });
+ 
++  descriptors.push_back({
++      "Motion Steps",
++      HdCyclesRenderSettingsTokens->motionSteps,
++      VtValue(3),
++  });
++  descriptors.push_back({
++      "Deformation Blur",
++      HdCyclesRenderSettingsTokens->deformationBlur,
++      VtValue(true),
++  });
+   descriptors.push_back({
+       "Device",
+       HdCyclesRenderSettingsTokens->device,
+@@ -528,6 +538,23 @@ void HdCyclesDelegate::SetRenderSetting(const PXR_NS::TfToken &key, const PXR_NS
+     session->params.use_sample_subset = session->params.sample_subset_offset > 0;
+     ++_settingsVersion;
+   }
++  else if (key == HdCyclesRenderSettingsTokens->motionSteps) {
++    // Cycles needs an odd number of steps, with the frame itself in the middle
++    const int steps = VtValue::Cast<int>(value).GetWithDefault(_renderParam->motionSteps);
++    _renderParam->motionSteps = std::clamp(steps, 3, 65) | 1;
++    ++_settingsVersion;
++  }
++  else if (key == HdCyclesRenderSettingsTokens->deformationBlur) {
++    _renderParam->deformationBlur = VtValue::Cast<bool>(value).GetWithDefault(
++        _renderParam->deformationBlur);
++    ++_settingsVersion;
++  }
++  else if (key == HdCyclesRenderSettingsTokens->houdiniFps) {
++    const double fps = VtValue::Cast<double>(value).GetWithDefault(_renderParam->fps);
++    if (fps > 0.0) {
++      _renderParam->fps = fps;
++    }
++  }
+   else {
+     const std::string &keyString = key.GetString();
+     if (keyString.rfind("cycles:integrator:", 0) == 0) {
+@@ -560,6 +587,12 @@ VtValue HdCyclesDelegate::GetRenderSetting(const TfToken &key) const
+   if (key == HdCyclesRenderSettingsTokens->timeLimit) {
+     return VtValue(session->params.time_limit);
+   }
++  if (key == HdCyclesRenderSettingsTokens->motionSteps) {
++    return VtValue(_renderParam->motionSteps);
++  }
++  if (key == HdCyclesRenderSettingsTokens->deformationBlur) {
++    return VtValue(_renderParam->deformationBlur);
++  }
+   if (key == HdCyclesRenderSettingsTokens->samples) {
+     return VtValue(session->params.samples);
+   }
+diff --git a/src/hydra/render_delegate.h b/src/hydra/render_delegate.h
+index 5fee11ee2..2cf3e6f51 100644
+--- a/src/hydra/render_delegate.h
++++ b/src/hydra/render_delegate.h
+@@ -22,7 +22,10 @@ HDCYCLES_NAMESPACE_OPEN_SCOPE
+     ((threads, "cycles:threads")) \
+     ((timeLimit, "cycles:time_limit")) \
+     ((samples, "cycles:samples")) \
+-    ((sampleOffset, "cycles:sample_offset"))
++    ((sampleOffset, "cycles:sample_offset")) \
++    ((motionSteps, "cycles:motion_steps")) \
++    ((deformationBlur, "cycles:deformation_blur")) \
++    ((houdiniFps, "houdini:fps"))
+ // clang-format on
+ 
+ TF_DECLARE_PUBLIC_TOKENS(HdCyclesRenderSettingsTokens, HD_CYCLES_RENDER_SETTINGS_TOKENS);
+diff --git a/src/hydra/render_pass.cpp b/src/hydra/render_pass.cpp
+index c7cb0749b..7e29b4a3e 100644
+--- a/src/hydra/render_pass.cpp
++++ b/src/hydra/render_pass.cpp
+@@ -21,6 +21,7 @@
+ #include "session/session.h"
+ 
+ #include <pxr/imaging/hd/renderPassState.h>
++#include <pxr/imaging/hd/rprim.h>
+ 
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+@@ -62,6 +63,48 @@ bool HdCyclesRenderPass::IsConverged() const
+   return true;
+ }
+ 
++HdCyclesMotion HdCyclesRenderPass::GetMotion(const HdCyclesCamera *camera,
++                                             const HdRenderPassAovBindingVector &aovBindings) const
++{
++  HdCyclesMotion motion;
++  motion.deformation = _renderParam->deformationBlur;
++
++  if (_renderParam->session->scene->integrator->get_motion_blur()) {
++    if (camera && camera->GetShutterClose() > camera->GetShutterOpen()) {
++      motion.steps = _renderParam->motionSteps;
++      motion.open = camera->GetShutterOpen();
++      motion.close = camera->GetShutterClose();
++      motion.blur = true;
++    }
++    return motion;
++  }
++
++  for (const HdRenderPassAovBinding &aovBinding : aovBindings) {
++    PassType type = PASS_NONE;
++    ustring lightgroup;
++    if (FindCyclesPass(aovBinding.aovName, &type, &lightgroup) && type == PASS_MOTION) {
++      motion.steps = 3;
++      motion.open = -1.0f;
++      motion.close = 1.0f;
++      motion.deformation = true;
++      break;
++    }
++  }
++  return motion;
++}
++
++void HdCyclesRenderPass::SyncMotion()
++{
++  HdRenderIndex *const index = GetRenderIndex();
++  // Marking prims dirty has no effect here for prims that come from a scene index
++  for (const SdfPath &id : index->GetRprimIds()) {
++    HdRprim *const rprim = const_cast<HdRprim *>(index->GetRprim(id));
++    HdDirtyBits bits = HdChangeTracker::DirtyTransform | HdChangeTracker::DirtyPoints |
++                       HdChangeTracker::DirtyNormals | HdChangeTracker::DirtyWidths;
++    rprim->Sync(index->GetSceneDelegateForRprim(id), _renderParam, &bits, HdReprTokens->hull);
++  }
++}
++
+ void HdCyclesRenderPass::ResetConverged()
+ {
+   for (const HdRenderPassAovBinding &aovBinding : _renderParam->GetAovBindings()) {
+@@ -87,8 +130,20 @@ void HdCyclesRenderPass::_Execute(const HdRenderPassStateSharedPtr &renderPassSt
+ 
+     const unsigned int settingsVersion = renderDelegate->GetRenderSettingsVersion();
+ 
+-    // Update requested AOV bindings
+     const HdRenderPassAovBindingVector &aovBindings = renderPassState->GetAovBindings();
++
++    // Scene data is synced before the camera and AOVs are known, so sync geometry again if it
++    // needs other motion samples.
++    const HdCyclesMotion motion = GetMotion(
++        static_cast<const HdCyclesCamera *>(renderPassState->GetCamera()), aovBindings);
++    if (motion != _renderParam->motion) {
++      _renderParam->motion = motion;
++      scene->mutex.unlock();
++      SyncMotion();
++      scene->mutex.lock();
++    }
++
++    // Update requested AOV bindings
+     if (_renderParam->GetAovBindings() != aovBindings ||
+         // Need to resync passes when denoising is enabled or disabled to update the pass mode
+         (settingsVersion != _lastSettingsVersion && scene->integrator->use_denoise_is_modified()))
+diff --git a/src/hydra/render_pass.h b/src/hydra/render_pass.h
+index fbcb2baaa..2a22da54d 100644
+--- a/src/hydra/render_pass.h
++++ b/src/hydra/render_pass.h
+@@ -6,11 +6,14 @@
+ #pragma once
+ 
+ #include "hydra/config.h"
++#include "hydra/session.h"
+ 
+ #include <pxr/imaging/hd/renderPass.h>
+ 
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
++class HdCyclesCamera;
++
+ class HdCyclesRenderPass final : public PXR_NS::HdRenderPass {
+  public:
+   HdCyclesRenderPass(PXR_NS::HdRenderIndex *index,
+@@ -23,6 +26,11 @@ class HdCyclesRenderPass final : public PXR_NS::HdRenderPass {
+  private:
+   void ResetConverged();
+ 
++  void SyncMotion();
++
++  HdCyclesMotion GetMotion(const HdCyclesCamera *camera,
++                           const PXR_NS::HdRenderPassAovBindingVector &aovBindings) const;
++
+   void _Execute(const PXR_NS::HdRenderPassStateSharedPtr &renderPassState,
+                 const PXR_NS::TfTokenVector &renderTags) override;
+ 
+diff --git a/src/hydra/session.h b/src/hydra/session.h
+index 0ce43730b..22032ca51 100644
+--- a/src/hydra/session.h
++++ b/src/hydra/session.h
+@@ -31,6 +31,34 @@ bool FindCyclesPass(const PXR_NS::TfToken &aovName,
+                     CCL_NS::PassType *type,
+                     CCL_NS::ustring *lightgroup);
+ 
++/* Times to sample motion at, relative to the frame. Motion blur covers the shutter of the render
++ * camera, the motion pass covers the previous to the next frame. */
++struct HdCyclesMotion {
++  int steps = 0;
++  float open = 0.0f;
++  float close = 0.0f;
++  bool blur = false;
++  bool deformation = true;
++
++  bool operator==(const HdCyclesMotion &other) const
++  {
++    return steps == other.steps && open == other.open && close == other.close &&
++           blur == other.blur && deformation == other.deformation;
++  }
++  bool operator!=(const HdCyclesMotion &other) const
++  {
++    return !(*this == other);
++  }
++  float Time(const int step) const
++  {
++    return open + (close - open) * step / (steps - 1);
++  }
++  float CenterTime() const
++  {
++    return (steps) ? 0.5f * (open + close) : 0.0f;
++  }
++};
++
+ class HdCyclesSession final : public PXR_NS::HdRenderParam {
+  public:
+   HdCyclesSession(CCL_NS::Session *session_, const bool keep_nodes);
+@@ -85,6 +113,13 @@ class HdCyclesSession final : public PXR_NS::HdRenderParam {
+   CCL_NS::Session *session;
+   bool keep_nodes;
+ 
++  /* Motion that scene data was last requested with, set by the render pass. */
++  HdCyclesMotion motion;
++  /* Settings to choose the motion with. */
++  int motionSteps = 3;
++  bool deformationBlur = true;
++  double fps = 24.0;
++
+  private:
+   const bool _ownCyclesSession;
+   double _stageMetersPerUnit = 0.01;
+diff --git a/src/hydra/util.cpp b/src/hydra/util.cpp
+index ecfe5d40b..27a1d9cd7 100644
+--- a/src/hydra/util.cpp
++++ b/src/hydra/util.cpp
+@@ -4,6 +4,8 @@
+  * SPDX-License-Identifier: Apache-2.0 */
+ 
+ #include "hydra/util.h"
++#include "hydra/session.h"
++#include "scene/geometry.h"
+ #include "scene/attribute.h"
+ 
+ #include <pxr/base/gf/vec2f.h>
+@@ -93,6 +95,101 @@ TfTokenVector PrimvarNamesAtInterpolation(const HdPrimvarsSchema &primvars,
+   return result;
+ }
+ 
++bool ReadPointsAtTime(const HdPrimvarsSchema &primvars,
++                      const float time,
++                      const double fps,
++                      const size_t count,
++                      VtVec3fArray *points)
++{
++  const VtValue value = ReadPrimvar(primvars, HdTokens->points);
++  if (!value.IsHolding<VtVec3fArray>()) {
++    return false;
++  }
++  *points = value.UncheckedGet<VtVec3fArray>();
++  if (time == 0.0f) {
++    return points->size() >= count;
++  }
++
++  const VtValue velocitiesValue = ReadPrimvar(primvars, HdTokens->velocities);
++  if (velocitiesValue.IsHolding<VtVec3fArray>()) {
++    const VtVec3fArray &velocities = velocitiesValue.UncheckedGet<VtVec3fArray>();
++    if (velocities.size() == points->size()) {
++      const VtValue accelerationsValue = ReadPrimvar(primvars, HdTokens->accelerations);
++      const VtVec3fArray accelerations = accelerationsValue.GetWithDefault<VtVec3fArray>();
++      const float seconds = float(time / fps);
++      GfVec3f *const data = points->data();
++      for (size_t i = 0; i < points->size(); ++i) {
++        data[i] += velocities[i] * seconds;
++        if (accelerations.size() == points->size()) {
++          data[i] += accelerations[i] * (0.5f * seconds * seconds);
++        }
++      }
++      return points->size() >= count;
++    }
++  }
++
++  const size_t size = points->size();
++  const VtValue sample =
++      primvars.GetPrimvar(HdTokens->points).GetPrimvarValue()->GetValue(time);
++  if (!sample.IsHolding<VtVec3fArray>()) {
++    return false;
++  }
++  *points = sample.UncheckedGet<VtVec3fArray>();
++  /* Different topology at this time. */
++  return points->size() == size && size >= count;
++}
++
++void PopulatePositions(const HdPrimvarsSchema &primvars,
++                       const HdRenderParam *renderParam,
++                       Geometry *geom,
++                       Attribute *attr,
++                       const size_t count)
++{
++  const HdCyclesSession *const session = static_cast<const HdCyclesSession *>(renderParam);
++  const HdCyclesMotion &motion = session->motion;
++
++  const auto write = [&](const int attrStep, const VtVec3fArray &points) {
++    std::copy_n(reinterpret_cast<const packed_float3 *>(points.data()),
++                std::min(points.size(), count),
++                attr->data_for_write<packed_float3>(attrStep));
++  };
++
++  VtVec3fArray points;
++  if (!ReadPointsAtTime(primvars, motion.CenterTime(), session->fps, count, &points) &&
++      !ReadPointsAtTime(primvars, 0.0f, session->fps, count, &points))
++  {
++    return;
++  }
++
++  bool hasMotion = false;
++  if (motion.steps && motion.deformation) {
++    std::vector<VtVec3fArray> steps(motion.steps);
++    for (int step = 0; step < motion.steps; ++step) {
++      if (!ReadPointsAtTime(primvars, motion.Time(step), session->fps, count, &steps[step])) {
++        steps[step] = points;
++      }
++      hasMotion |= (steps[step] != points);
++    }
++
++    if (hasMotion) {
++      geom->set_motion_steps(motion.steps);
++      geom->set_use_motion_blur(motion.blur);
++      attr->add_motion(geom);
++      for (int step = 0; step < motion.steps; ++step) {
++        write(attr->time_step_to_attr_step(step, motion.steps), steps[step]);
++      }
++    }
++  }
++
++  if (!hasMotion) {
++    geom->set_motion_steps(0);
++    geom->set_use_motion_blur(false);
++    attr->remove_motion();
++  }
++
++  write(0, points);
++}
++
+ void ApplyPrimvars(AttributeSet &attributes,
+                    const ustring &name,
+                    VtValue value,
+diff --git a/src/hydra/util.h b/src/hydra/util.h
+index 69254c509..fd5ce137b 100644
+--- a/src/hydra/util.h
++++ b/src/hydra/util.h
+@@ -13,6 +13,8 @@
+ #include <pxr/imaging/hd/enums.h>
+ #include <pxr/imaging/hd/primvarsSchema.h>
+ #include <pxr/imaging/hd/sceneIndex.h>
++#include <pxr/base/vt/array.h>
++#include <pxr/imaging/hd/renderDelegate.h>
+ #include <pxr/imaging/hd/timeSampleArray.h>
+ #include <pxr/imaging/hd/types.h>
+ 
+@@ -102,6 +104,21 @@ PXR_NS::TfToken ReadPrimvarRole(const PXR_NS::HdPrimvarsSchema &primvars,
+ PXR_NS::TfTokenVector PrimvarNamesAtInterpolation(const PXR_NS::HdPrimvarsSchema &primvars,
+                                                   PXR_NS::HdInterpolation interpolation);
+ 
++/* Points at a time relative to the frame, from velocities if there are any and time samples
++ * otherwise. False if they are not available for this number of points. */
++bool ReadPointsAtTime(const PXR_NS::HdPrimvarsSchema &primvars,
++                      float time,
++                      double fps,
++                      size_t count,
++                      PXR_NS::VtVec3fArray *points);
++
++/* Set position attribute from points over time, or only at the frame without motion. */
++void PopulatePositions(const PXR_NS::HdPrimvarsSchema &primvars,
++                       const PXR_NS::HdRenderParam *renderParam,
++                       CCL_NS::Geometry *geom,
++                       CCL_NS::Attribute *attr,
++                       size_t count);
++
+ /* Convert a Hydra primvar value to a Cycles attribute. */
+ void ApplyPrimvars(CCL_NS::AttributeSet &attributes,
+                    const CCL_NS::ustring &name,

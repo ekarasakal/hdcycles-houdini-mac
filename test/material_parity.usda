@@ -1,0 +1,197 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Y"
+)
+def Xform "World"
+{
+    def Camera "cam"
+    {
+        float focalLength = 35
+        float horizontalAperture = 36
+        float verticalAperture = 8
+        double3 xformOp:translate = (0, 0, 22)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+    }
+    def DistantLight "sun"
+    {
+        float inputs:intensity = 2
+        float inputs:angle = 3
+        double3 xformOp:rotateXYZ = (-30, 30, 0)
+        uniform token[] xformOpOrder = ["xformOp:rotateXYZ"]
+    }
+    def DomeLight "dome"
+    {
+        float inputs:intensity = 0.5
+    }
+    def Scope "mat"
+    {
+        def Material "plain"
+        {
+            token outputs:mtlx:surface.connect = </World/mat/plain/s.outputs:out>
+            def Shader "s"
+            {
+                uniform token info:id = "ND_standard_surface_surfaceshader"
+                color3f inputs:base_color = (0.6, 0.1, 0.1)
+                float inputs:specular = 0
+                token outputs:out
+            }
+        }
+        def Material "sheen"
+        {
+            token outputs:mtlx:surface.connect = </World/mat/sheen/s.outputs:out>
+            def Shader "s"
+            {
+                uniform token info:id = "ND_standard_surface_surfaceshader"
+                color3f inputs:base_color = (0.6, 0.1, 0.1)
+                float inputs:specular = 0
+                float inputs:sheen = 1
+                color3f inputs:sheen_color = (1, 1, 1)
+                float inputs:sheen_roughness = 0.3
+                token outputs:out
+            }
+        }
+        def Material "coat"
+        {
+            token outputs:mtlx:surface.connect = </World/mat/coat/s.outputs:out>
+            def Shader "s"
+            {
+                uniform token info:id = "ND_standard_surface_surfaceshader"
+                color3f inputs:base_color = (0.6, 0.6, 0.6)
+                float inputs:specular = 0
+                float inputs:coat = 1
+                color3f inputs:coat_color = (0.2, 0.5, 1)
+                float inputs:coat_roughness = 0.1
+                token outputs:out
+            }
+        }
+        def Material "coat_white"
+        {
+            token outputs:mtlx:surface.connect = </World/mat/coat_white/s.outputs:out>
+            def Shader "s"
+            {
+                uniform token info:id = "ND_standard_surface_surfaceshader"
+                color3f inputs:base_color = (0.6, 0.1, 0.1)
+                float inputs:specular = 0
+                float inputs:coat = 1
+                float inputs:coat_roughness = 0.1
+                token outputs:out
+            }
+        }
+        def Material "opbr_fuzz"
+        {
+            token outputs:mtlx:surface.connect = </World/mat/opbr_fuzz/s.outputs:out>
+            def Shader "s"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                color3f inputs:base_color = (0.6, 0.1, 0.1)
+                float inputs:specular_weight = 0
+                float inputs:fuzz_weight = 1
+                color3f inputs:fuzz_color = (1, 1, 1)
+                float inputs:fuzz_roughness = 0.5
+                token outputs:out
+            }
+        }
+        def Material "opbr_coat"
+        {
+            token outputs:mtlx:surface.connect = </World/mat/opbr_coat/s.outputs:out>
+            def Shader "s"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                color3f inputs:base_color = (0.6, 0.6, 0.6)
+                float inputs:specular_weight = 0
+                float inputs:coat_weight = 1
+                color3f inputs:coat_color = (0.2, 0.5, 1)
+                float inputs:coat_roughness = 0.1
+                float inputs:coat_darkening = 1
+                token outputs:out
+            }
+        }
+        def Material "opbr_coat_dark"
+        {
+            token outputs:mtlx:surface.connect = </World/mat/opbr_coat_dark/s.outputs:out>
+            def Shader "s"
+            {
+                uniform token info:id = "ND_open_pbr_surface_surfaceshader"
+                color3f inputs:base_color = (0.6, 0.1, 0.1)
+                float inputs:specular_weight = 0
+                float inputs:coat_weight = 1
+                float inputs:coat_roughness = 0.1
+                float inputs:coat_darkening = 1
+                token outputs:out
+            }
+        }
+        def Material "std_spec"
+        {
+            token outputs:mtlx:surface.connect = </World/mat/std_spec/s.outputs:out>
+            def Shader "s"
+            {
+                uniform token info:id = "ND_standard_surface_surfaceshader"
+                color3f inputs:base_color = (0.6, 0.1, 0.1)
+                float inputs:specular = 1
+                float inputs:specular_roughness = 0.3
+                token outputs:out
+            }
+        }
+    }
+    def Scope "geo"
+    {
+        def Sphere "plain" (prepend apiSchemas = ["MaterialBindingAPI"])
+        {
+            double radius = 0.9
+            rel material:binding = </World/mat/plain>
+            double3 xformOp:translate = (-7.7, 0, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+        def Sphere "sheen" (prepend apiSchemas = ["MaterialBindingAPI"])
+        {
+            double radius = 0.9
+            rel material:binding = </World/mat/sheen>
+            double3 xformOp:translate = (-5.5, 0, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+        def Sphere "coat" (prepend apiSchemas = ["MaterialBindingAPI"])
+        {
+            double radius = 0.9
+            rel material:binding = </World/mat/coat>
+            double3 xformOp:translate = (-3.3, 0, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+        def Sphere "coat_white" (prepend apiSchemas = ["MaterialBindingAPI"])
+        {
+            double radius = 0.9
+            rel material:binding = </World/mat/coat_white>
+            double3 xformOp:translate = (-1.1, 0, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+        def Sphere "opbr_fuzz" (prepend apiSchemas = ["MaterialBindingAPI"])
+        {
+            double radius = 0.9
+            rel material:binding = </World/mat/opbr_fuzz>
+            double3 xformOp:translate = (1.1, 0, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+        def Sphere "opbr_coat" (prepend apiSchemas = ["MaterialBindingAPI"])
+        {
+            double radius = 0.9
+            rel material:binding = </World/mat/opbr_coat>
+            double3 xformOp:translate = (3.3, 0, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+        def Sphere "opbr_coat_dark" (prepend apiSchemas = ["MaterialBindingAPI"])
+        {
+            double radius = 0.9
+            rel material:binding = </World/mat/opbr_coat_dark>
+            double3 xformOp:translate = (5.5, 0, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+        def Sphere "std_spec" (prepend apiSchemas = ["MaterialBindingAPI"])
+        {
+            double radius = 0.9
+            rel material:binding = </World/mat/std_spec>
+            double3 xformOp:translate = (7.7, 0, 0)
+            uniform token[] xformOpOrder = ["xformOp:translate"]
+        }
+    }
+}
