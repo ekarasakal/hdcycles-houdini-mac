@@ -1,0 +1,102 @@
+Summary: Cryptomatte per instance (cycles:cryptomatte_instances): optionally each point instancer copy gets its own CryptoObject name, the prototype path plus its instance index.
+Cryptomatte per instance.
+
+All instances of a point instancer share the prototype's path as their Cryptomatte object name
+(patch 0015), so a single piece of RBD debris cannot be picked in comp. The render setting
+cycles:cryptomatte_instances (off by default) names each instance /World/inst/proto[42], where 42
+is the instance's index as in the instanceId AOV. The Solaris viewport restarts when it changes.
+
+diff --git a/src/hydra/geometry.inl b/src/hydra/geometry.inl
+--- a/src/hydra/geometry.inl
++++ b/src/hydra/geometry.inl
+@@ -278,7 +278,9 @@
+     }
+   }
+ 
+-  // Cryptomatte name, where the prim is in the scene also when it is instanced
++  // Cryptomatte name, where the prim is in the scene also when it is instanced. All instances
++  // share it, unless cycles:cryptomatte_instances adds the instance index: /World/inst/proto[42],
++  // the same index as the instanceId AOV.
+   SdfPath originPath = HdPrimOriginSchema::GetFromParent(primDs).GetOriginPath(
+       HdPrimOriginSchemaTokens->scenePath);
+   if (originPath.IsEmpty()) {
+@@ -294,9 +296,16 @@
+     if (properties.asset_name.empty()) {
+       properties.asset_name = ustring(originPath.GetParentPath().GetString());
+     }
+-    for (Object *instance : _instances) {
+-      if (instance->name != objectName) {
+-        instance->name = objectName;
++    const bool perInstance = static_cast<const HdCyclesSession *>(renderParam)
++                                 ->cryptomatteInstances &&
++                             !Base::GetInstancerId().IsEmpty();
++    for (size_t i = 0; i < _instances.size(); ++i) {
++      Object *const instance = _instances[i];
++      const ustring name = perInstance ?
++                               ustring(objectName.string() + "[" + std::to_string(i) + "]") :
++                               objectName;
++      if (instance->name != name) {
++        instance->name = name;
+         instance->tag_asset_name_modified();  // Cryptomatte hashes are updated together
+       }
+       properties.Apply(instance, Base::IsVisible());
+diff --git a/src/hydra/render_delegate.cpp b/src/hydra/render_delegate.cpp
+--- a/src/hydra/render_delegate.cpp
++++ b/src/hydra/render_delegate.cpp
+@@ -535,6 +535,9 @@
+   descriptors.push_back({"Cryptomatte Levels",
+                          HdCyclesRenderSettingsTokens->cryptomatteLevels,
+                          VtValue(6)});
++  descriptors.push_back({"Cryptomatte Per Instance",
++                         HdCyclesRenderSettingsTokens->cryptomatteInstances,
++                         VtValue(false)});
+   descriptors.push_back({"Transparent Glass",
+                          HdCyclesRenderSettingsTokens->filmTransparentGlass,
+                          VtValue(false)});
+@@ -735,6 +738,10 @@
+     _renderParam->ribbonCurves = VtValue::Cast<TfToken>(shape).GetWithDefault(TfToken()) ==
+                                  TfToken("ribbon");
+   }
++  else if (key == HdCyclesRenderSettingsTokens->cryptomatteInstances) {
++    // Read when the objects are synced; the viewport restarts when it changes
++    _renderParam->cryptomatteInstances = VtValue::Cast<bool>(value).GetWithDefault(false);
++  }
+   else if (key == HdCyclesRenderSettingsTokens->houdiniFps) {
+     const double fps = VtValue::Cast<double>(value).GetWithDefault(_renderParam->fps);
+     if (fps > 0.0) {
+@@ -817,6 +824,9 @@
+   if (key == HdCyclesRenderSettingsTokens->deformationBlur) {
+     return VtValue(_renderParam->deformationBlur);
+   }
++  if (key == HdCyclesRenderSettingsTokens->cryptomatteInstances) {
++    return VtValue(_renderParam->cryptomatteInstances);
++  }
+   if (key == HdCyclesRenderSettingsTokens->curveShape) {
+     return VtValue(TfToken(_renderParam->ribbonCurves ? "ribbon" : "thick"));
+   }
+diff --git a/src/hydra/render_delegate.h b/src/hydra/render_delegate.h
+--- a/src/hydra/render_delegate.h
++++ b/src/hydra/render_delegate.h
+@@ -30,7 +30,8 @@
+     ((filmTransparentGlass, "cycles:film:transparent_glass")) \
+     ((filmTransparentRoughness, "cycles:film:transparent_roughness_threshold")) \
+     ((houdiniFps, "houdini:fps")) \
+-    ((curveShape, "cycles:curve_shape"))
++    ((curveShape, "cycles:curve_shape")) \
++    ((cryptomatteInstances, "cycles:cryptomatte_instances"))
+ // clang-format on
+ 
+ TF_DECLARE_PUBLIC_TOKENS(HdCyclesRenderSettingsTokens, HD_CYCLES_RENDER_SETTINGS_TOKENS);
+diff --git a/src/hydra/session.h b/src/hydra/session.h
+--- a/src/hydra/session.h
++++ b/src/hydra/session.h
+@@ -144,6 +144,9 @@
+   /* cycles:curve_shape: cubic curves are flat ribbons instead of round tubes, unless the primvar
+    * cycles:curve_shape of an object says otherwise. */
+   bool ribbonCurves = false;
++  /* cycles:cryptomatte_instances: each instance of a point instancer gets its own Cryptomatte
++   * object name, the prototype's path and its instance index: /World/inst/proto[42]. */
++  bool cryptomatteInstances = false;
+ 
+   /* Framing that husk passes as render settings instead of in the render pass state: the data
+    * window, pixel aspect ratio and conform policy of the UsdRenderSettings prim. Only used for

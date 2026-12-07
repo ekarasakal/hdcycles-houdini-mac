@@ -184,7 +184,10 @@ Light groups are not denoised.
 **Cryptomatte:** turn on Object, Material or Asset in the AOVs (`CryptoObject`, `CryptoMaterial`,
 `CryptoAsset`); Cryptomatte Levels is the number of ids per pixel. husk writes a preview layer, the ranks
 (`CryptoObject00` and so on) and the manifest into the EXR. Names are prim paths; all copies of a point
-instancer share the prototype's name. The asset is the parent prim's path, or Asset Name of the Object
+instancer share the prototype's name, unless Cryptomatte Per Instance (`cycles:cryptomatte_instances`,
+patch 0036) is on: then each copy is the prototype's path and its instance index,
+`/World/inst/proto[42]`, the index of the `instanceId` AOV, so single pieces (RBD debris) can be
+picked in comp. The asset is the parent prim's path, or Asset Name of the Object
 Properties LOP. Checked against the specification (hashes, ids, coverage), not in Nuke itself.
 
 ## Materials
@@ -264,7 +267,12 @@ within 1% of Karma.
 A light's Light Link and Shadow Link collections (Light LOP, Light Linker LOP, or
 `collection:lightLink` / `collection:shadowLink`) choose which objects it lights and which cast its
 shadows, also for native instances (patch 0024). Individual point instancer instances have no prim
-path, so they follow their prototype. Cycles allows 63 different combinations of links.
+path, so they follow their prototype. Cycles allows 63 different combinations of light links (and 63 of
+shadow links). Past that, the objects left over are lit (shadowed) by every light: the plugin prints
+`hdCycles ERROR: light linking: ...` and husk exits with code 1 before rendering, so the farm fails
+the frame instead of passing a wrong one (patch 0037). Light Linking Overflow = Warn in the Cycles
+Render Settings LOP (`cycles:light_linking_overflow = "warn"`) prints the error and renders. The
+viewport always renders.
 
 Point instancer primvars with `instance` interpolation (displayColor, Cd, any float, vector or color)
 reach the prototype's material through a primvar reader, per instance (patch 0025), unless the
@@ -275,9 +283,11 @@ prototype has a primvar of the same name.
 Curves keep their USD shape (patch 0023): bspline (Houdini's default for hair), bezier and catmullRom
 with any wrap are resampled onto Cycles' Catmull-Rom curves, two keys a segment (six for bezier), and
 linear curves are Cycles' linear tubes. Cubic curves are round tubes with round ends, as in Karma
-(patch 0030), in objects of up to 20,000 curves. Objects with more (hair, fur) are flat ribbons facing
-the camera, Blender's "Strand" shape, which looks the same at hair widths and renders about 15%
-faster. A constant primvar `cycles:curve_shape` ("thick" or "ribbon") chooses for one object.
+(patch 0030). Curve Shape in the Cycles Render Settings LOP (`cycles:curve_shape`, patch 0035) makes
+them flat ribbons facing the camera instead, Blender's "Strand" shape, which looks the same at hair
+widths and renders about 15% faster for hair and fur. A constant primvar `cycles:curve_shape`
+("thick" or "ribbon") overrides it for one object. The shape never depends on the number of curves,
+so an object keeps it on every frame and in every Deadline chunk.
 
 ## Known limits
 
@@ -353,7 +363,9 @@ faster. A constant primvar `cycles:curve_shape` ("thick" or "ribbon") chooses fo
 
 ## Render farm
 
-Workers must be Apple Silicon Macs with a Houdini of the version the plugin was built for.
+Workers must be Apple Silicon Macs with a Houdini of the version the plugin was built for. The package is
+off on other systems (`"enable": "houdini_os == 'macos'"`), so Linux or Windows workers that see the
+same package folder skip it.
 
     tools/make_farm_package.sh /path/on/share/cycles
 
@@ -373,7 +385,10 @@ every AOV with `tests/reference`; about 100 s per device. The references were ma
 the same limits. After an intended change of the look, check the images and run `--update`. Then
 `tests/framing_test.py` checks crops (`dataWindowNDC`), aperture offsets, conform policies and pixel aspect
 against renders of equivalent plain cameras (no references), and `tests/ids_test.py` checks that
-`primId` and `instanceId` of a point instancer are exact.
+`primId` and `instanceId` of a point instancer are exact, `tests/fps_test.py` that velocity motion blur
+has the right length at 24, 25 and 30 fps (husk passes the stage's frame rate as `houdini:fps`, the
+Solaris viewport Houdini's $FPS), and `tests/light_link_overflow_test.py` that too many light linking
+combinations stop husk with an error.
 
     tests/viewport_karma.sh [OUT] [scene ...]
 

@@ -7,7 +7,9 @@
             "cycles:device",
             "cycles:threads",
             "cycles:viewport:pixel_size",
-            "cycles:viewport:low_res_start"
+            "cycles:viewport:low_res_start",
+            "cycles:curve_shape",
+            "cycles:cryptomatte_instances"
         ],
         "needsselection": true
     }

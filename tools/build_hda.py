@@ -280,6 +280,13 @@ t = special(hou.IntParmTemplate("cryptomatte_levels", "Cryptomatte Levels", 1, (
             "cycles:film:cryptomatte_levels", "INT", 6)
 t.setHelp("Number of ids per pixel. cycles:film:cryptomatte_levels")
 out.append(t)
+t = special(hou.ToggleParmTemplate("cryptomatte_instances", "Cryptomatte Per Instance", False),
+            "cycles:cryptomatte_instances", "BOOLEAN", False)
+t.setHelp("cycles:cryptomatte_instances. Each instance of a point instancer gets its own name in "
+          "CryptoObject: the prototype's path and the instance index, /World/inst/proto[42] (the "
+          "index of the instanceId AOV). Off: all instances of a prototype share its path. "
+          "Restarts the viewport render.")
+out.append(t)
 folder("AOVs/Output", out)
 viewport = [
     special(hou.IntParmTemplate("viewport_pixel_size", "Pixel Size", 1, (1,), menu_items=["0", "1", "2", "4"],
@@ -301,7 +308,24 @@ viewport[2].setHelp("cycles:viewport:samples. Samples in the viewport; 0 uses Sa
 viewport[3].setHelp("cycles:viewport:denoise")
 folder("Viewport", [hou.LabelParmTemplate("viewport_note", "", column_labels=(
     "Only the Solaris viewport uses these; husk renders ignore them.",))] + viewport)
+curve_shape = special(hou.StringParmTemplate("curve_shape", "Curve Shape", 1, ("thick",),
+                                             menu_items=["thick", "ribbon"],
+                                             menu_labels=["Round Tubes (as Karma)", "Flat Ribbons"]),
+                      "cycles:curve_shape", "ENUM", "thick")
+curve_shape.setHelp("cycles:curve_shape. Shape of cubic curves: round tubes, or flat ribbons facing the "
+                    "camera, which are cheaper for hair and fur. The constant primvar cycles:curve_shape "
+                    "(thick or ribbon) overrides it for one object. Restarts the viewport render.")
+overflow = special(hou.StringParmTemplate("light_linking_overflow", "Light Linking Overflow", 1, ("error",),
+                                          menu_items=["error", "warn"],
+                                          menu_labels=["Error (stop husk)", "Warn and render"]),
+                   "cycles:light_linking_overflow", "ENUM", "error")
+overflow.setHelp("cycles:light_linking_overflow. Cycles has 63 different combinations of light (and of "
+                 "shadow) links. Beyond that, objects are lit by every light. Error: husk prints "
+                 "'hdCycles ERROR' and exits with code 1 before rendering, so the farm fails the frame. "
+                 "Warn: it prints the error and renders. The viewport always renders.")
 folder("Advanced", [
+    curve_shape,
+    overflow,
     special(hou.IntParmTemplate("threads", "CPU Threads (0 = all)", 1, (0,), min=0, max=64), "cycles:threads", "INT", 0),
     special(hou.IntParmTemplate("sample_offset", "Sample Offset", 1, (0,), min=0, max=1024),
             "cycles:sample_offset", "INT", 0),

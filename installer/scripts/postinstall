@@ -42,6 +42,7 @@ write_package() {
   chmod 644 "$new"
   cat > "$new" <<J
 {
+  "enable": "houdini_os == 'macos'",
   "env": [
     {
       "CYCLES_ROOT": {
@@ -84,6 +85,9 @@ write_env() {
     echo "$ENV_BEGIN"
     echo "CYCLES_ROOT = \"$ROOT/houdini$version/houdini\""
     echo "CYCLES_DEVICE = METAL"
+    # No ";&": Houdini expands an unset $HOUDINI_PATH to its default path, & included, so the
+    # defaults stay (checked in 21.0 and 22.0); a second & would add them twice. Only a line
+    # without $HOUDINI_PATH would drop them.
     echo "HOUDINI_PATH = \"\$CYCLES_ROOT;\$HOUDINI_PATH\""
     echo "$ENV_END"; } >> "$file" || { say "WARNING: cannot write $file"; return 1; }
   say "wrote the hdCycles lines into $file"

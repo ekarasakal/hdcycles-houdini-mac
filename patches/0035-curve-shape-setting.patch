@@ -1,0 +1,105 @@
+Summary: Curve shape from a render setting: cubic curves are round tubes unless Curve Shape (cycles:curve_shape) says ribbons; no longer switched by curve count, so shapes stay the same from frame to frame.
+Curve shape from a render setting.
+
+Patch 0030 made objects of up to 20,000 curves round tubes and larger ones flat ribbons. In an FX
+setup whose curve count changes over time (growing trails, curves from a simulation), the shading
+changed on the frame the count passed 20,000, and Deadline chunks could not avoid it.
+
+Now the render setting cycles:curve_shape ("thick", the default, or "ribbon") chooses for all cubic
+curves, and the constant primvar cycles:curve_shape still overrides it for one object. The Solaris
+viewport restarts when the setting changes (UsdRenderers.json).
+
+diff --git a/src/hydra/curves.cpp b/src/hydra/curves.cpp
+--- a/src/hydra/curves.cpp
++++ b/src/hydra/curves.cpp
+@@ -298,12 +298,17 @@
+     else if (linear) {
+       samples = {0.0f};
+     }
+-    /* Cubic curves are round tubes, as in Karma, up to kMaxThickCurves curves. Beyond that the
+-     * object is hair or fur, where tubes cost more (about 15% for 150,000 hairs) and flat
+-     * ribbons facing the camera look the same. The constant primvar cycles:curve_shape
+-     * ("thick" or "ribbon") chooses for one object. */
+-    constexpr size_t kMaxThickCurves = 20000;
+-    bool thick = curveVertexCounts.size() <= kMaxThickCurves;
++    /* Cubic curves are round tubes, as in Karma, or flat ribbons facing the camera: the render
++     * setting cycles:curve_shape ("thick" or "ribbon") chooses for all, the constant primvar
++     * cycles:curve_shape for one object. Never by curve count, so that an object keeps its shape
++     * on every frame. Ribbons are cheaper for hair and fur (tubes cost about 15% more for 150,000
++     * hairs) and look the same from a distance. */
++    bool thick = true;
++    {
++      const HdCyclesSession *const session = static_cast<const HdCyclesSession *>(
++          sceneDelegate->GetRenderIndex().GetRenderDelegate()->GetRenderParam());
++      thick = !session->ribbonCurves;
++    }
+     {
+       const HdPrimvarsSchema primvars = HdPrimvarsSchema::GetFromParent(prim.dataSource);
+       const VtValue shape = ReadPrimvar(primvars, TfToken("cycles:curve_shape"));
+diff --git a/src/hydra/render_delegate.cpp b/src/hydra/render_delegate.cpp
+--- a/src/hydra/render_delegate.cpp
++++ b/src/hydra/render_delegate.cpp
+@@ -508,6 +508,11 @@
+       VtValue(true),
+   });
+   descriptors.push_back({
++      "Curve Shape",
++      HdCyclesRenderSettingsTokens->curveShape,
++      VtValue(TfToken("thick")),
++  });
++  descriptors.push_back({
+       "Device",
+       HdCyclesRenderSettingsTokens->device,
+       GetRenderSetting(HdCyclesRenderSettingsTokens->device),
+@@ -721,6 +726,15 @@
+     scene->background->tag_update(scene);
+     ++_settingsVersion;
+   }
++  else if (key == HdCyclesRenderSettingsTokens->curveShape) {
++    // Read by the curves when they are synced; the viewport restarts when it changes
++    // (UsdRenderers.json), and husk sets it before the first sync.
++    const VtValue shape = value.IsHolding<std::string>() ?
++                              VtValue(TfToken(value.UncheckedGet<std::string>())) :
++                              value;
++    _renderParam->ribbonCurves = VtValue::Cast<TfToken>(shape).GetWithDefault(TfToken()) ==
++                                 TfToken("ribbon");
++  }
+   else if (key == HdCyclesRenderSettingsTokens->houdiniFps) {
+     const double fps = VtValue::Cast<double>(value).GetWithDefault(_renderParam->fps);
+     if (fps > 0.0) {
+@@ -803,6 +817,9 @@
+   if (key == HdCyclesRenderSettingsTokens->deformationBlur) {
+     return VtValue(_renderParam->deformationBlur);
+   }
++  if (key == HdCyclesRenderSettingsTokens->curveShape) {
++    return VtValue(TfToken(_renderParam->ribbonCurves ? "ribbon" : "thick"));
++  }
+   if (key == HdCyclesRenderSettingsTokens->filmTransparent) {
+     return VtValue(_renderParam->filmTransparent);
+   }
+diff --git a/src/hydra/render_delegate.h b/src/hydra/render_delegate.h
+--- a/src/hydra/render_delegate.h
++++ b/src/hydra/render_delegate.h
+@@ -29,7 +29,8 @@
+     ((cryptomatteLevels, "cycles:film:cryptomatte_levels")) \
+     ((filmTransparentGlass, "cycles:film:transparent_glass")) \
+     ((filmTransparentRoughness, "cycles:film:transparent_roughness_threshold")) \
+-    ((houdiniFps, "houdini:fps"))
++    ((houdiniFps, "houdini:fps")) \
++    ((curveShape, "cycles:curve_shape"))
+ // clang-format on
+ 
+ TF_DECLARE_PUBLIC_TOKENS(HdCyclesRenderSettingsTokens, HD_CYCLES_RENDER_SETTINGS_TOKENS);
+diff --git a/src/hydra/session.h b/src/hydra/session.h
+--- a/src/hydra/session.h
++++ b/src/hydra/session.h
+@@ -141,6 +141,9 @@
+   /* A volume field was replaced, set until the volumes are synced again. */
+   bool volumeFieldsChanged = false;
+   double fps = 24.0;
++  /* cycles:curve_shape: cubic curves are flat ribbons instead of round tubes, unless the primvar
++   * cycles:curve_shape of an object says otherwise. */
++  bool ribbonCurves = false;
+ 
+   /* Framing that husk passes as render settings instead of in the render pass state: the data
+    * window, pixel aspect ratio and conform policy of the UsdRenderSettings prim. Only used for

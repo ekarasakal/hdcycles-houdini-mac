@@ -31,6 +31,7 @@ CASES = {
     "volumes": ("volumes", {"tol": 2.0}),
     "volume_constant": ("volume_constant", {}),
     "curve_tubes": ("curve_tubes", {}),
+    "curve_ribbon": ("curve_tubes", {"settings": {"curve_shape": "ribbon"}}),
     "specular_parity": ("specular_parity", {}),
     "motion": ("motion", {"settings": {"i_motion_blur": 1}}),
     "motion_off": ("motion", {}),
@@ -55,6 +56,10 @@ CASES = {
     "cryptomatte": ("properties", {"cryptomatte": True, "lops": [
         (OBJ, {"primpattern": "/World/geo/ball", "p_asset_name": 'a "quoted" ball'})], "settings": {
             "f_transparent": 1, "aov_CryptoObject": 1, "aov_CryptoMaterial": 1, "aov_CryptoAsset": 1}}),
+    # Each of the three instances has its own name; "names" is the CryptoObject manifest
+    "cryptomatte_instances": ("instancer", {"cryptomatte": True, "names": [
+        "/World/inst/protos/box[0]", "/World/inst/protos/box[1]", "/World/inst/protos/box[2]"],
+        "settings": {"aov_CryptoObject": 1, "cryptomatte_instances": 1}}),
     "cryptomatte_asset": ("motion", {"cryptomatte": True, "settings": {
         "i_motion_blur": 1, "cryptomatte_levels": 4, "aov_CryptoAsset": 1}}),
     "cycles_material": ("properties", {"lops": [
@@ -182,7 +187,7 @@ def murmur3(data):
     return h ^ h >> 16
 
 
-def check_cryptomatte(path, parts, alpha):
+def check_cryptomatte(path, parts, alpha, names=None):
     """Decode it from the specification: names, hashes, ids, coverage."""
     spec, problems = oiio.ImageBuf(path).spec(), []
     meta = {a.name: a.value for a in spec.extra_attribs if a.name.startswith("cryptomatte/")}
@@ -194,6 +199,8 @@ def check_cryptomatte(path, parts, alpha):
         manifest = json.loads(meta["cryptomatte/%s/manifest" % key])
         if key != ("%08x" % murmur3(layer.encode()))[:7]:
             problems.append(layer + ": wrong key " + key)
+        if names is not None and layer.endswith("CryptoObject") and sorted(manifest) != sorted(names):
+            problems.append("%s: names %s, expected %s" % (layer, sorted(manifest), sorted(names)))
         known = set()
         for name, text in manifest.items():
             h = murmur3(name.encode())
@@ -256,7 +263,8 @@ def run(name, device):
     parts = read(base + ".exr")
     problems, worst = check_rules(name, parts), 0.0
     if CASES[name][1].get("cryptomatte"):
-        problems += check_cryptomatte(base + ".exr", parts, "f_transparent" in CASES[name][1]["settings"])
+        problems += check_cryptomatte(base + ".exr", parts, "f_transparent" in CASES[name][1]["settings"],
+                                      CASES[name][1].get("names"))
     reference = os.path.join(REFERENCE, name + ".exr")
     if ARGS.update and not problems and device == devices[0]:
         write(reference, parts)

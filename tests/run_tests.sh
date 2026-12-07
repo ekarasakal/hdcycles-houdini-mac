@@ -31,6 +31,8 @@ unset PXR_PLUGINPATH_NAME CYCLES_DEVICE HOUDINI_PATH
 case " ${ARGS[*]-} " in
   *" --only "*|*" --update "*) ;;
   *) "$RES/bin/hython" "$HERE/framing_test.py" --husk "$RES/bin/husk" --work "$T/framing" || code=1
-     "$RES/bin/hython" "$HERE/ids_test.py" --husk "$RES/bin/husk" --work "$T/ids" || code=1;;
+     "$RES/bin/hython" "$HERE/ids_test.py" --husk "$RES/bin/husk" --work "$T/ids" || code=1
+     "$RES/bin/hython" "$HERE/fps_test.py" --husk "$RES/bin/husk" --work "$T/fps" || code=1
+     "$RES/bin/hython" "$HERE/light_link_overflow_test.py" --husk "$RES/bin/husk" --work "$T/overflow" || code=1;;
 esac
 exit $code

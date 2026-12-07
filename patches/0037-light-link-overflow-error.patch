@@ -1,0 +1,145 @@
+Summary: Light linking past Cycles' 63 combinations is an error: "hdCycles ERROR" on stderr and husk exits with code 1 before rendering (cycles:light_linking_overflow = warn renders anyway).
+Light linking overflow is an error.
+
+When the light (or shadow) links needed more than Cycles' 63 combinations, the objects left over
+were silently lit by every light (patch 0024), with only a log warning: a farm passed wrong frames.
+
+Now the plugin prints "hdCycles ERROR: light linking: N objects need more than the 63 different
+combinations ..." to stderr and raises a USD runtime error. husk counts neither in its exit code, so
+in a husk render (husk passes batchCommandLine) the plugin stops the process with exit code 1
+before it renders, and no image is written. The render setting cycles:light_linking_overflow
+("error", the default, or "warn") turns that off. The Solaris viewport always renders.
+
+diff --git a/src/hydra/session.cpp b/src/hydra/session.cpp
+--- a/src/hydra/session.cpp
++++ b/src/hydra/session.cpp
+@@ -25,6 +25,7 @@
+ #include <map>
+ #include <set>
+ #include <iterator>
++#include <unistd.h>
+ 
+ HDCYCLES_NAMESPACE_OPEN_SCOPE
+ 
+@@ -273,7 +274,7 @@
+ 
+     /* Objects in the same linked categories form a set; set 0 is in none. */
+     std::map<std::vector<TfToken>, uint> sets;
+-    bool overflow = false;
++    size_t overflow = 0; /* objects left in set 0 because there was no set left for them */
+     for (auto &[object, categories] : _objectCategories) {
+       std::vector<TfToken> key;
+       for (const TfToken &category : categories) {
+@@ -289,7 +290,7 @@
+             it = sets.emplace(key, uint(sets.size() + 1)).first;
+           }
+           else {
+-            overflow = true;
++            ++overflow;
+           }
+         }
+         if (it != sets.end()) {
+@@ -305,8 +306,30 @@
+       object->tag_update(session->scene.get());
+     }
+     if (overflow) {
+-      LOG_WARNING << "Cycles supports " << LIGHT_LINK_SET_MAX - 1 << " different combinations of "
+-                  << (shadow ? "shadow" : "light") << " links, more are ignored";
++      /* The render goes on, but these objects are lit (or shadowed) by every light: wrong frames
++       * that look like a successful render. Say so where a farm (Deadline) sees it: a line on
++       * stderr, and a USD runtime error, which husk counts in its error summary. */
++      const std::string message = TfStringPrintf(
++          "hdCycles ERROR: light linking: %zu objects need more than the %d different "
++          "combinations of %s links that Cycles supports; they are %s by every light",
++          overflow,
++          int(LIGHT_LINK_SET_MAX) - 1,
++          shadow ? "shadow" : "light",
++          shadow ? "shadowed" : "lit");
++      fprintf(stderr, "%s\n", message.c_str());
++      TF_RUNTIME_ERROR(message);
++      if (batch && failOnLightLinkOverflow && !viewport.active) {
++        /* husk counts no Hydra error in its exit code. Stop before rendering, so that no wrong
++         * frame is written and the farm marks the task failed. */
++        fprintf(stderr,
++                "hdCycles ERROR: stopping the render (exit code 1). Fewer light linking "
++                "combinations fix it; Light Linking Overflow = Warn in the Cycles Render Settings "
++                "(cycles:light_linking_overflow) renders anyway.\n");
++        fflush(stderr);
++        fflush(stdout);
++        _exit(1);
++      }
++      fflush(stderr);
+     }
+ 
+     for (const auto &[light, links] : _lightLinks) {
+diff --git a/src/hydra/render_delegate.cpp b/src/hydra/render_delegate.cpp
+--- a/src/hydra/render_delegate.cpp
++++ b/src/hydra/render_delegate.cpp
+@@ -513,6 +513,11 @@
+       VtValue(TfToken("thick")),
+   });
+   descriptors.push_back({
++      "Light Linking Overflow",
++      HdCyclesRenderSettingsTokens->lightLinkingOverflow,
++      VtValue(TfToken("error")),
++  });
++  descriptors.push_back({
+       "Device",
+       HdCyclesRenderSettingsTokens->device,
+       GetRenderSetting(HdCyclesRenderSettingsTokens->device),
+@@ -742,6 +747,16 @@
+     // Read when the objects are synced; the viewport restarts when it changes
+     _renderParam->cryptomatteInstances = VtValue::Cast<bool>(value).GetWithDefault(false);
+   }
++  else if (key == HdCyclesRenderSettingsTokens->lightLinkingOverflow) {
++    const VtValue mode = value.IsHolding<std::string>() ?
++                             VtValue(TfToken(value.UncheckedGet<std::string>())) :
++                             value;
++    _renderParam->failOnLightLinkOverflow = VtValue::Cast<TfToken>(mode).GetWithDefault(
++                                                TfToken()) != TfToken("warn");
++  }
++  else if (key == HdCyclesRenderSettingsTokens->batchCommandLine) {
++    _renderParam->batch = true;
++  }
+   else if (key == HdCyclesRenderSettingsTokens->houdiniFps) {
+     const double fps = VtValue::Cast<double>(value).GetWithDefault(_renderParam->fps);
+     if (fps > 0.0) {
+@@ -824,6 +839,9 @@
+   if (key == HdCyclesRenderSettingsTokens->deformationBlur) {
+     return VtValue(_renderParam->deformationBlur);
+   }
++  if (key == HdCyclesRenderSettingsTokens->lightLinkingOverflow) {
++    return VtValue(TfToken(_renderParam->failOnLightLinkOverflow ? "error" : "warn"));
++  }
+   if (key == HdCyclesRenderSettingsTokens->cryptomatteInstances) {
+     return VtValue(_renderParam->cryptomatteInstances);
+   }
+diff --git a/src/hydra/render_delegate.h b/src/hydra/render_delegate.h
+--- a/src/hydra/render_delegate.h
++++ b/src/hydra/render_delegate.h
+@@ -31,7 +31,9 @@
+     ((filmTransparentRoughness, "cycles:film:transparent_roughness_threshold")) \
+     ((houdiniFps, "houdini:fps")) \
+     ((curveShape, "cycles:curve_shape")) \
+-    ((cryptomatteInstances, "cycles:cryptomatte_instances"))
++    ((cryptomatteInstances, "cycles:cryptomatte_instances")) \
++    ((lightLinkingOverflow, "cycles:light_linking_overflow")) \
++    ((batchCommandLine, "batchCommandLine"))
+ // clang-format on
+ 
+ TF_DECLARE_PUBLIC_TOKENS(HdCyclesRenderSettingsTokens, HD_CYCLES_RENDER_SETTINGS_TOKENS);
+diff --git a/src/hydra/session.h b/src/hydra/session.h
+--- a/src/hydra/session.h
++++ b/src/hydra/session.h
+@@ -147,6 +147,11 @@
+   /* cycles:cryptomatte_instances: each instance of a point instancer gets its own Cryptomatte
+    * object name, the prototype's path and its instance index: /World/inst/proto[42]. */
+   bool cryptomatteInstances = false;
++  /* cycles:light_linking_overflow: "error" stops a husk render (exit code 1) when the light
++   * links need more combinations than Cycles has, "warn" renders on. */
++  bool failOnLightLinkOverflow = true;
++  /* husk is rendering (it passes its command line as a render setting), not the viewport */
++  bool batch = false;
+ 
+   /* Framing that husk passes as render settings instead of in the render pass state: the data
+    * window, pixel aspect ratio and conform policy of the UsdRenderSettings prim. Only used for
